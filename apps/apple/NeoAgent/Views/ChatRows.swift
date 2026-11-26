@@ -1428,7 +1428,7 @@ private struct PlanApprovalCard: View {
         VStack(alignment: .leading, spacing: 6) {
             (Text("More details ").fontWeight(.semibold) + Text("(optional)").foregroundStyle(.secondary))
                 .font(.app(.footnote))
-            TextField("Anything the agent should know or do differently", text: $note, axis: .vertical)
+            TextField("Anything the agent should know as it works", text: $note, axis: .vertical)
                 .lineLimit(2...6)
                 .textFieldStyle(.plain)
                 .font(.app(.callout))
@@ -1439,7 +1439,7 @@ private struct PlanApprovalCard: View {
                     if text.count > Self.noteLimit { note = String(text.prefix(Self.noteLimit)) }
                 }
                 .accessibilityLabel("More details, optional")
-            Text("Goes to the agent with your answer. It doesn't approve anything the steps don't.")
+            Text("Goes to the agent if you approve, and approves nothing the steps don't. Deny stops the task.")
                 .font(.app(.caption))
                 .foregroundStyle(.secondary)
         }
@@ -1509,7 +1509,8 @@ private struct PlanApprovalCard: View {
         sending = true
         Task {
             refused = await store.answer(
-                approval, approved: approved, plan: edits, note: plan.notes ? note : nil, client: client)
+                // The note goes with an approval: Deny stops the task (agentd 0.25.0).
+                approval, approved: approved, plan: edits, note: plan.notes && approved ? note : nil, client: client)
             sending = false
         }
     }

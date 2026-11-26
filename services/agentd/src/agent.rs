@@ -579,6 +579,22 @@ impl std::fmt::Display for PlanFirst {
 
 impl std::error::Error for PlanFirst {}
 
+/// The user denied a plan: the task stops there, with no more model turns
+/// (0.25.0; before, the model was told and asked them what to do instead).
+#[derive(Debug)]
+struct PlanDenied;
+
+impl std::fmt::Display for PlanDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the user denied the plan")
+    }
+}
+
+impl std::error::Error for PlanDenied {}
+
+/// The answer of a task whose plan the user denied.
+const PLAN_DENIED: &str = "You denied the plan, so I stopped here. Tell me what you'd like instead.";
+
 /// What the model gets instead of its first card (PlanFirst).
 const PLAN_FIRST: &str = "not done yet: this needs the user's OK. If anything else in this task will need it too (another \
      command that may ask, more clicks or typing, an install), call update_plan now and name on each step what it \
@@ -2461,6 +2477,10 @@ impl Agent {
                     let started = Instant::now();
                     let content = match self.update_plan(state, &args, resumed) {
                         Ok(content) => content,
+                        Err(err) if err.is::<PlanDenied>() => {
+                            self.record_tool(state, &name, started, "denied", 0);
+                            break 'task Outcome::Finished(PLAN_DENIED.into(), "cancelled");
+                        }
                         Err(err) => match err.downcast::<Park>() {
                             Ok(park) => break 'task Outcome::Parked(park),
                             Err(err) => format!("error: {err:#}"),
@@ -2908,16 +2928,18 @@ impl Agent {
                     "approved: the user approved your plan. {covered}{changed}{added}"
                 ))
             }
-            Decision::Denied | Decision::Changed => Ok(match note {
-                Some(note) => format!(
-                    "denied: the user didn't approve this plan, so don't start on it. They wrote:\n{note}\n\nIf \
-                     that says what they'd like instead, make a new plan that follows it (update_plan); otherwise \
-                     ask them. Don't try another way on your own."
-                ),
-                None => "denied: the user didn't approve this plan, so don't start on it. Ask them what they'd like \
-                         instead; don't try another way."
+            // Deny stops the task: nothing more runs, and no model turn is spent
+            // on it. A note sent with it (an older app's) isn't acted on.
+            Decision::Denied => {
+                tracing::info!(task = %state.task, noted = note.is_some(), "plan denied: the task stops");
+                Err(anyhow::Error::new(PlanDenied))
+            }
+            // Approved, but what it would cover now isn't what the card showed.
+            Decision::Changed => Ok(
+                "denied: the plan changed before it was approved, so don't start on it. \
+                                    Ask the user what they'd like; don't try another way."
                     .into(),
-            }),
+            ),
             Decision::Unattended => Ok("not approved: a scheduled run can't ask.".into()),
         }
     }
@@ -7701,7 +7723,8 @@ mod plan_tests {
         let said = agent.update_plan(&mut state, &progress, None).unwrap();
         assert!(said.starts_with("ok: plan saved (1 of 3 done)"), "{said}");
 
-        // Something new asks again, about only what's new; denied, nothing changes.
+        // Something new asks again, about only what's new; denied, the task
+        // stops and nothing it was granted changes.
         let mut more = progress.clone();
         more["items"][1]["site"] = json!("mail.google.com");
         let again = parks(agent.update_plan(&mut state, &more, None));
@@ -7709,10 +7732,10 @@ mod plan_tests {
             again.card["covers"],
             json!({"sites": ["mail.google.com"], "apps": [], "shell": false, "keys": [], "commands": [], "installs": []})
         );
-        let said = agent
+        let denied = agent
             .update_plan(&mut state, &more, answer(&again.card, false, None))
-            .unwrap();
-        assert!(said.starts_with("denied:"), "{said}");
+            .unwrap_err();
+        assert!(denied.is::<PlanDenied>(), "{denied}");
         assert_eq!(state.grant.needs.sites, Vec::<String>::new());
         assert_eq!(state.grant.needs.apps, vec!["Mousepad"]);
 
@@ -8038,6 +8061,48 @@ mod plan_tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    #[tokio::test]
+    async fn deny_on_a_plan_card_stops_the_task_with_no_more_turns() {
+        // No model here: a turn after the answer would end the task in an error.
+        let (agent, dir) = test_agent();
+        agent
+            .secrets
+            .put("GITHUB_TOKEN", "ghp_test_value_123456")
+            .unwrap();
+        let mut state = a_task(&agent);
+        state.messages = vec![
+            json!({"role": "system", "content": ""}),
+            json!({"role": "user", "content": "write the list"}),
+        ];
+        let park = parks(agent.update_plan(&mut state, &plan_args(), None));
+        state.queue = vec![json!({"id": "c1", "type": "function",
+            "function": {"name": "update_plan", "arguments": plan_args().to_string()}})];
+        agent
+            .store
+            .park(
+                &park.id,
+                "t1",
+                &park.card,
+                &serde_json::to_string(&state).unwrap(),
+                &agent.policy_version(),
+            )
+            .unwrap();
+        assert!(
+            agent
+                .answer_approval(&park.id, false, None, Some("me".into()))
+                .is_ok()
+        );
+        for _ in 0..200 {
+            if !events(&agent, "task.finished").is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(events(&agent, "task.finished")[0]["status"], "cancelled");
+        assert_eq!(events(&agent, "message").last().unwrap()["text"], PLAN_DENIED);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn what_the_user_adds_to_a_plan_goes_to_the_agent_and_grants_nothing() {
         let (agent, dir) = test_agent();
@@ -8082,20 +8147,15 @@ mod plan_tests {
             answer.note = Some(note.into());
             Some(answer)
         };
-        // Denied with it: the agent may plan again from what they said.
-        let said = agent
+        // Denied, even with a note (an older app's): the task stops.
+        let denied = agent
             .update_plan(
                 &mut state,
                 &plan_args(),
                 with(false, "Skip Slack, just write the list"),
             )
-            .unwrap();
-        assert!(
-            said.starts_with("denied:")
-                && said.contains("They wrote:\nSkip Slack, just write the list")
-                && said.contains("make a new plan that follows it"),
-            "{said}"
-        );
+            .unwrap_err();
+        assert!(denied.is::<PlanDenied>(), "{denied}");
         assert!(state.grant.needs.is_empty());
 
         // Approved with it: the agent reads it, a saved key's value redacted,

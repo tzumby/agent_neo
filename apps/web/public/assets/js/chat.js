@@ -342,7 +342,7 @@ function planCard(card, ctx) {
   const approve = h("button", { class: "button button-primary", type: "button" }, "Approve plan");
   const note = p.notes ? h("textarea", {
     class: "field card-edit plan-note", rows: 2, maxlength: PLAN_NOTE_LENGTH, spellcheck: "true",
-    placeholder: "Anything the agent should know or do differently", "aria-describedby": `plan-note-${card.id}`,
+    placeholder: "Anything the agent should know as it works", "aria-describedby": `plan-note-${card.id}`,
   }) : null;
   if (note) {
     note.value = planNotes.get(card.id) || "";
@@ -351,7 +351,7 @@ function planCard(card, ctx) {
   const details = note ? h("label", { class: "label plan-note-label" },
     h("span", null, "More details ", h("span", { class: "plan-note-optional" }, "(optional)")), note,
     h("span", { class: "plan-note-hint", id: `plan-note-${card.id}` },
-      "Goes to the agent with your answer. It doesn't approve anything the steps don't.")) : null;
+      "Goes to the agent if you approve, and approves nothing the steps don't. Deny stops the task.")) : null;
 
   /** The steps again, after a change to the list; `focus` picks what has focus after. */
   function draw(focus) {
@@ -436,7 +436,8 @@ function planCard(card, ctx) {
     refusal.hidden = !words;
   };
   deny.addEventListener("click", () => busyButton(deny, async () => {
-    const why = await ctx.store.answerPlan(card, false, undefined, note?.value);
+    // Deny stops the task (agentd 0.25.0): the note goes with an approval only.
+    const why = await ctx.store.answerPlan(card, false);
     refused(why && `Not sent: ${why}`);
   }));
   approve.addEventListener("click", () => busyButton(approve, async () => {

@@ -170,7 +170,7 @@ Mousepad took "Café ☕ crème brûlée" and "Zürich 東京 ✓" exactly (§8)
 
 **Screenshots for the model** (`vision.rs`):
 
-- `Agent::pixel_input` decides, as a task starts or resumes: Pixel input on (the `pixel_input` setting), a desktop with native apps, and a model that takes images (`llm::takes_images`). Otherwise `app_screenshot`, `app_zoom` and `app_gui` aren't offered and no screenshot goes to the model. The models that take images: Claude's (all of them do), and on Together the ones checked with a real image on 2026-11-25. Kimi-K3 read one; GLM-5.3 refuses images (`multimodal_not_supported`).
+- `Agent::pixel_input` decides, as a task starts (agentd 0.27.0: a task under way keeps its tools when the setting changes, since a different tool list would have the prompt cache write its whole conversation again): Pixel input on (the `pixel_input` setting), a desktop with native apps, and a model that takes images (`llm::takes_images`). Otherwise `app_screenshot`, `app_zoom` and `app_gui` aren't offered and no screenshot goes to the model. The models that take images: Claude's (all of them do), and on Together the ones checked with a real image on 2026-11-25. Kimi-K3 read one; GLM-5.3 refuses images (`multimodal_not_supported`).
 - A screenshot is saved like any other image, and the conversation holds only a reference to it.
 - Before the model's next turn, one message brings the new screenshots, labelled as the apps' content.
 - When a request goes out, the newest two are attached as images for a model that sees them. Every other reference becomes a line of text, and so does every reference for a model that doesn't see images.

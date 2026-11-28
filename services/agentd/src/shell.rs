@@ -25,8 +25,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::watch;
 
-use crate::llm::truncate;
-
 pub struct Shell {
     /// Empty: run as agentd's own user, directly (local development only).
     pub run_as: String,
@@ -56,11 +54,21 @@ pub struct ShellOutput {
     /// The user pressed Stop while it ran.
     pub stopped: bool,
     pub text: String,
+    /// Bytes of a long output that aren't in `text` (`Captured::cut`).
+    omitted: usize,
     limit_secs: u64,
 }
 
+/// What the model gets of a long output: this much of its start…
+const MODEL_HEAD_CHARS: usize = 3000;
+/// …and this much of its end, where a build's error, a test's summary and
+/// everything on stderr (which comes after stdout) are.
+const MODEL_TAIL_CHARS: usize = 5000;
+
 impl ShellOutput {
-    /// For the model: the exit code, then the start of the output.
+    /// For the model: the exit code, then the output, or the start and the
+    /// end of a long one. Only the start (before 0.27.0) left the model
+    /// running the command again through `tail` to see how it ended.
     pub fn for_model(&self) -> String {
         if self.stopped {
             return "stopped: the user stopped the task while this command ran".into();
@@ -70,7 +78,21 @@ impl ShellOutput {
         }
         let code = self.code.map_or("?".to_string(), |c| c.to_string());
         let note = if self.timed_out { " (timed out)" } else { "" };
-        format!("exit code {code}{note}\n{}", truncate(&self.text, 8000))
+        let count = self.text.chars().count();
+        if count <= MODEL_HEAD_CHARS + MODEL_TAIL_CHARS {
+            return format!("exit code {code}{note}\n{}", self.text);
+        }
+        let start: String = self.text.chars().take(MODEL_HEAD_CHARS).collect();
+        let end: String = self.text.chars().skip(count - MODEL_TAIL_CHARS).collect();
+        // What `text` itself left out of a larger output is in the part
+        // dropped here, with its own note: counted, or megabytes would read
+        // as a few thousand characters.
+        let left_out = count - MODEL_HEAD_CHARS - MODEL_TAIL_CHARS + self.omitted;
+        let about = if self.omitted > 0 { "about " } else { "" };
+        format!(
+            "exit code {code}{note}\n{start}\n[… {about}{left_out} characters left out here; to see them, run it \
+             again through grep, head or tail …]\n{end}"
+        )
     }
 
     /// For the app: the end of the output, which usually matters most.
@@ -130,26 +152,31 @@ impl Captured {
         self.tail.extend(&chunk[overflow - removed..]);
     }
 
+    #[cfg(test)]
+    fn text(self, values: &[(String, String)]) -> String {
+        self.cut(values).0
+    }
+
     /// The output with `values` (name, value; longest first) redacted, cut to
-    /// about OUTPUT_HEAD bytes from the start and OUTPUT_TAIL from the end.
-    /// Values are found before cutting, and a cut inside one moves to its edge,
-    /// so no part of a value is left at a cut. The margins make sure a value
-    /// that runs past the captured bytes lies beyond the cuts.
-    fn text(mut self, values: &[(String, String)]) -> String {
+    /// about OUTPUT_HEAD bytes from the start and OUTPUT_TAIL from the end,
+    /// and how many bytes the cut left out. Values are found before cutting,
+    /// and a cut inside one moves to its edge, so no part of a value is left
+    /// at a cut. The margins make sure a value that runs past the captured
+    /// bytes lies beyond the cuts.
+    fn cut(mut self, values: &[(String, String)]) -> (String, usize) {
         if self.omitted == 0 {
             self.head.extend(self.tail);
             let all = String::from_utf8_lossy(&self.head);
             if all.len() <= OUTPUT_HEAD + OUTPUT_TAIL {
-                return redact(&all, values);
+                return (redact(&all, values), 0);
             }
             let spans = spans(&all, values);
             let head_end = head_cut(&all, OUTPUT_HEAD, &spans);
             let tail_start = tail_cut(&all, all.len() - OUTPUT_TAIL, &spans).max(head_end);
-            return cut_text(
-                &all[..head_end],
-                tail_start - head_end,
-                &all[tail_start..],
-                values,
+            let omitted = tail_start - head_end;
+            return (
+                cut_text(&all[..head_end], omitted, &all[tail_start..], values),
+                omitted,
             );
         }
         let head = String::from_utf8_lossy(&self.head);
@@ -161,7 +188,10 @@ impl Captured {
             &spans(&tail, values),
         );
         let omitted = head.len() - head_end + self.omitted + tail_start;
-        cut_text(&head[..head_end], omitted, &tail[tail_start..], values)
+        (
+            cut_text(&head[..head_end], omitted, &tail[tail_start..], values),
+            omitted,
+        )
     }
 }
 
@@ -353,6 +383,7 @@ impl Shell {
                 timed_out: !stopped,
                 stopped,
                 text: String::new(),
+                omitted: 0,
                 limit_secs: timeout_secs,
             });
         };
@@ -367,14 +398,16 @@ impl Shell {
             .collect();
         values.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.1.cmp(&b.1)));
         values.dedup_by(|a, b| a.1 == b.1);
-        let mut text = stdout.text(&values);
-        text.push_str(&stderr.text(&values));
+        let (mut text, stdout_omitted) = stdout.cut(&values);
+        let (stderr, stderr_omitted) = stderr.cut(&values);
+        text.push_str(&stderr);
         let text = text.trim().to_string();
         Ok(ShellOutput {
             code: status.code(),
             timed_out: !local && started.elapsed() >= Duration::from_secs(timeout_secs),
             stopped: false,
             text,
+            omitted: stdout_omitted + stderr_omitted,
             limit_secs: timeout_secs,
         })
     }
@@ -469,10 +502,65 @@ mod tests {
             timed_out: false,
             stopped: false,
             text: "abcdef".into(),
+            omitted: 0,
             limit_secs: 1,
         };
         assert_eq!(out.tail(10), "abcdef");
         assert_eq!(out.tail(2), "[4 earlier characters]\nef");
+    }
+
+    #[test]
+    fn the_model_gets_the_start_and_the_end_of_a_long_output() {
+        let output = |text: String| ShellOutput {
+            code: Some(1),
+            timed_out: false,
+            stopped: false,
+            text,
+            omitted: 0,
+            limit_secs: 1,
+        };
+        // A short one whole.
+        assert_eq!(
+            output("ok\nerror: nope".into()).for_model(),
+            "exit code 1\nok\nerror: nope"
+        );
+        // A long build log: its first lines, and the error at its end.
+        let log = format!(
+            "Compiling…\n{}error[E0308]: mismatched types",
+            "é noise\n".repeat(2000)
+        );
+        let seen = output(log.clone()).for_model();
+        assert!(seen.starts_with("exit code 1\nCompiling…\n"), "{seen}");
+        assert!(seen.ends_with("error[E0308]: mismatched types"), "{seen}");
+        let left_out = log.chars().count() - MODEL_HEAD_CHARS - MODEL_TAIL_CHARS;
+        assert!(
+            seen.contains(&format!("[… {left_out} characters left out here")),
+            "{seen}"
+        );
+        assert!(seen.chars().count() < MODEL_HEAD_CHARS + MODEL_TAIL_CHARS + 200);
+        // Megabytes of it: what wasn't kept while it ran is counted too, since
+        // the note that says so is in the part left out here.
+        let mut build = Captured::default();
+        let line = "warning: unused variable\n".as_bytes();
+        (0..100_000).for_each(|_| build.push(line));
+        let printed = 100_000 * line.len();
+        let (text, omitted) = build.cut(&[]);
+        let (head, tail) = text
+            .split_once(&format!("\n[{omitted} output bytes omitted]\n"))
+            .expect("the cut's own note");
+        assert_eq!(head.len() + tail.len() + omitted, printed);
+        let seen = ShellOutput {
+            omitted,
+            ..output(text.clone())
+        }
+        .for_model();
+        assert!(!seen.contains("output bytes omitted"), "{seen}");
+        let left_out = text.chars().count() - MODEL_HEAD_CHARS - MODEL_TAIL_CHARS + omitted;
+        assert!(left_out > printed - 9000 && left_out < printed, "{left_out}");
+        assert!(
+            seen.contains(&format!("[… about {left_out} characters left out here")),
+            "{seen}"
+        );
     }
 
     /// Feeds `bytes` in pipe-sized chunks, as `capture` does.

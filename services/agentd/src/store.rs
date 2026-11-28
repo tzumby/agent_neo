@@ -92,9 +92,14 @@ pub struct QueuedMessage {
     /// where the resume carries on.
     #[serde(skip)]
     pub tab: Option<String>,
+    /// "I'm done" or "Skip": what the task that asked for the user left for
+    /// the one that carries on (its plan and what it had done, agent.rs
+    /// `Carry`), from its Action needed card.
+    #[serde(skip)]
+    pub carry: Option<String>,
 }
 
-const QUEUED_COLUMNS: &str = "id, session, text, by_user, created, tab_target";
+const QUEUED_COLUMNS: &str = "id, session, text, by_user, created, tab_target, carry";
 
 fn queued_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedMessage> {
     Ok(QueuedMessage {
@@ -104,6 +109,7 @@ fn queued_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedMessage
         by: row.get(3)?,
         created: row.get(4)?,
         tab: row.get(5)?,
+        carry: row.get(6)?,
     })
 }
 
@@ -449,6 +455,12 @@ impl Store {
             "DELETE FROM model_calls WHERE at < {TELEMETRY_CUTOFF};
              DELETE FROM tool_calls WHERE at < {TELEMETRY_CUTOFF};"
         ))?;
+        // What checkpoints removed is kept only while its task can still
+        // look back at it: one that ended without saying so (a crash) leaves
+        // nothing behind.
+        conn.execute_batch(
+            "DELETE FROM task_archive WHERE run NOT IN (SELECT id FROM runs WHERE status IN ('running', 'waiting'))",
+        )?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -552,9 +564,9 @@ impl Store {
             "INSERT INTO model_calls (run, kind, step, plan_step, model, ms, prompt_tokens, cache_read,
                cache_write, output_tokens, cost, finish, calls, tools, messages, kept, previous, cut,
                system_chars, tools_chars, tool_result_chars, assistant_chars, user_chars, images,
-               cache_miss, cache_missed_tokens)
+               cache_miss, cache_missed_tokens, thinking_dropped, folded)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-               ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+               ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
             params![
                 call.run,
                 call.kind,
@@ -582,9 +594,43 @@ impl Store {
                 parts.images as i64,
                 call.cache_miss.as_ref().map(|(kind, _)| kind.as_str()),
                 call.cache_miss.as_ref().and_then(|(_, tokens)| *tokens),
+                call.thinking_dropped.map(|n| n as i64),
+                call.folded as i64,
             ],
         )?;
         Ok(())
+    }
+
+    // --- What a task's checkpoints removed (checkpoint.rs) --------------------------
+
+    /// Keeps what a checkpoint removed from a task's conversation, for
+    /// look_back. Gone when the task ends (`drop_archive`).
+    pub fn archive(&self, run: &str, checkpoint: u32, entries: &[crate::checkpoint::Entry]) -> Result<()> {
+        self.transact(|tx| {
+            let mut insert = tx.prepare(
+                "INSERT INTO task_archive (run, checkpoint, tool, args, content) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for entry in entries {
+                insert.execute(params![run, checkpoint, entry.tool, entry.args, entry.content])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// What a task's checkpoints removed, oldest first.
+    pub fn archived(&self, run: &str) -> Result<Vec<crate::checkpoint::Row>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT checkpoint, tool, args, content FROM task_archive WHERE run = ?1 ORDER BY id")?;
+        let rows = stmt.query_map(params![run], |row| {
+            Ok(crate::checkpoint::Row {
+                checkpoint: row.get(0)?,
+                tool: row.get(1)?,
+                args: row.get(2)?,
+                content: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// A tool call's telemetry row (telemetry.rs): its name, time, the size
@@ -679,6 +725,10 @@ impl Store {
             &format!("UPDATE runs SET status = ?2, updated = {NOW} WHERE id = ?1"),
             params![id, status],
         )?;
+        // Working, or waiting on a card: anything else is its end.
+        if !matches!(status, "running" | "waiting") {
+            drop_archive(&conn, id)?;
+        }
         Ok(())
     }
 
@@ -712,6 +762,7 @@ impl Store {
             if changed > 0 && consolidate && status != "cancelled" {
                 crate::consolidate::enqueue_after_run(tx, id)?;
             }
+            drop_archive(tx, id)?;
             Ok(())
         })
     }
@@ -1108,6 +1159,10 @@ impl Store {
             tx.execute("DELETE FROM history WHERE session = ?1", params![id])?;
             tx.execute("DELETE FROM chat_queue WHERE session = ?1", params![id])?;
             tx.execute(
+                "DELETE FROM task_archive WHERE run IN (SELECT id FROM runs WHERE session = ?1)",
+                params![id],
+            )?;
+            tx.execute(
                 "UPDATE schedules SET session = 'main' WHERE session = ?1",
                 params![id],
             )?;
@@ -1132,6 +1187,7 @@ impl Store {
 
     /// Queues a message (`tab`: the window it carries on in); its position
     /// in its conversation's queue (1 = next).
+    #[allow(clippy::too_many_arguments)]
     pub fn queue_message(
         &self,
         id: &str,
@@ -1139,13 +1195,14 @@ impl Store {
         text: &str,
         by: Option<&str>,
         tab: Option<&str>,
+        carry: Option<&str>,
         now: i64,
     ) -> Result<i64> {
         self.transact(|tx| {
             tx.execute(
-                "INSERT INTO chat_queue (id, session, text, by_user, created, tab_target)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![id, session, text, by, now, tab],
+                "INSERT INTO chat_queue (id, session, text, by_user, created, tab_target, carry)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, session, text, by, now, tab, carry],
             )?;
             tx.execute(
                 "UPDATE sessions SET updated = MAX(updated, ?2) WHERE id = ?1",
@@ -1174,7 +1231,7 @@ impl Store {
     pub fn queue_heads(&self) -> Result<Vec<QueuedMessage>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT q.id, q.session, q.text, q.by_user, q.created, q.tab_target FROM chat_queue q
+            "SELECT q.id, q.session, q.text, q.by_user, q.created, q.tab_target, q.carry FROM chat_queue q
              JOIN sessions s ON s.id = q.session
              WHERE s.archived = 0 AND s.deleted IS NULL
                AND q.rowid = (SELECT MIN(rowid) FROM chat_queue WHERE session = q.session)
@@ -1532,6 +1589,7 @@ impl Store {
             &format!("UPDATE runs SET status = 'error', answer = ?2, updated = {NOW} WHERE id = ?1"),
             params![id, answer],
         )?;
+        drop_archive(&conn, id)?;
         Ok(())
     }
 
@@ -1571,6 +1629,52 @@ impl Store {
             params![id, run],
         )?;
         Ok(())
+    }
+
+    /// What the task leaves on its Action needed card for the one that
+    /// carries on (agent.rs `Carry`): kept with the card, in the column an
+    /// approval's checkpoint has, and gone with it.
+    pub fn set_action_carry(&self, id: &str, carry: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE pending SET checkpoint = ?2 WHERE id = ?1 AND kind = 'action'",
+            params![id, carry],
+        )?;
+        Ok(())
+    }
+
+    /// Puts an Action needed card back as it was: its answer was claimed
+    /// (`remove_pending`) and then nothing could be started for it.
+    pub fn restore_action(&self, action: &Pending) -> Result<()> {
+        let card = if action.card.is_null() {
+            "{}".to_string()
+        } else {
+            action.card.to_string()
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO pending (id, kind, run, card, checkpoint, created, policy_version)
+             VALUES (?1, 'action', ?2, ?3, ?4, ?5, ?6)",
+            params![
+                action.id,
+                action.run,
+                card,
+                action.checkpoint,
+                action.created,
+                action.policy_version
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Action needed cards from before `cutoff` (unix seconds) keep their
+    /// place but not what their task left on them (`set_action_carry`).
+    pub fn clear_stale_carries(&self, cutoff: i64) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "UPDATE pending SET checkpoint = NULL WHERE kind = 'action' AND checkpoint IS NOT NULL AND created < ?1",
+            params![cutoff],
+        )?)
     }
 
     #[cfg(test)]
@@ -2007,6 +2111,13 @@ fn reconcile_legacy_memory_provenance(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// A task that ended takes with it what its checkpoints removed from its
+/// conversation: pages and output aren't kept past the task that read them.
+fn drop_archive(conn: &Connection, run: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM task_archive WHERE run = ?1", params![run])?;
+    Ok(())
+}
+
 /// Schema changes to databases made by earlier versions (PRAGMA user_version).
 /// Every change is additive, so an older agentd still reads and writes a
 /// newer database (it ignores versions above its own).
@@ -2015,7 +2126,7 @@ fn migrate(conn: &Connection) -> Result<()> {
 }
 
 /// The schema version this agentd migrates to.
-const LATEST_VERSION: i64 = 10;
+const LATEST_VERSION: i64 = 13;
 
 /// Migrates up to `target` (tests build older databases with it).
 fn migrate_to(conn: &Connection, target: i64) -> Result<()> {
@@ -2139,6 +2250,34 @@ fn migrate_to(conn: &Connection, target: i64) -> Result<()> {
             "BEGIN; {} PRAGMA user_version = 10; COMMIT;",
             migration_10()
         ))?;
+    }
+    if version < 11 && target >= 11 {
+        // Telemetry (0.27.0): the thinking blocks a model call lost to an
+        // edit of the history (null: the model doesn't report them).
+        conn.execute_batch(
+            "BEGIN; ALTER TABLE model_calls ADD COLUMN thinking_dropped INTEGER; PRAGMA user_version = 11; COMMIT;",
+        )?;
+    }
+    if version < 12 && target >= 12 {
+        // A queued "I'm done" keeps what its Action needed card held for the
+        // task that carries on (0.27.0).
+        conn.execute_batch(
+            "BEGIN; ALTER TABLE chat_queue ADD COLUMN carry TEXT; PRAGMA user_version = 12; COMMIT;",
+        )?;
+    }
+    if version < 13 && target >= 13 {
+        // Checkpoints (0.28.0, checkpoint.rs): what one removed from a task's
+        // conversation, kept for look_back until the task ends; and, in
+        // telemetry, the messages a checkpoint removed just before a call.
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS task_archive (
+               id INTEGER PRIMARY KEY, run TEXT NOT NULL, checkpoint INTEGER NOT NULL,
+               tool TEXT, args TEXT NOT NULL DEFAULT '', content TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS task_archive_by_run ON task_archive (run);
+             ALTER TABLE model_calls ADD COLUMN folded INTEGER;
+             PRAGMA user_version = 13; COMMIT;",
+        )?;
     }
     // A queued resume's window came after 0.16.0's first builds made
     // `chat_queue`: their databases get it too.
@@ -2549,6 +2688,125 @@ mod tests {
         assert!(store.claim_run(1000).unwrap().is_none());
         store.finish_run("b", "done", 2, None, "ok").unwrap();
         assert!(q("b3", 2, 500)); // free again
+    }
+
+    #[test]
+    fn what_a_task_left_on_its_action_needed_card_is_kept_a_day() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        for (card, run) in [("old", "r1"), ("new", "r2")] {
+            store.start_run(run, "x", None, "m", "v", None).unwrap();
+            store.add_action(card, run).unwrap();
+            store
+                .set_action_carry(card, "{\"notes\":[\"what the page said\"]}")
+                .unwrap();
+        }
+        store.start_run("r3", "x", None, "m", "v", None).unwrap();
+        store
+            .park(
+                "parked",
+                "r3",
+                &json!({"kind": "shell"}),
+                "{\"messages\":[]}",
+                "v",
+            )
+            .unwrap();
+        store
+            .read(|conn| {
+                Ok(conn.execute(
+                    "UPDATE pending SET created = 1000 WHERE id IN ('old', 'parked')",
+                    [],
+                )?)
+            })
+            .unwrap();
+        assert_eq!(store.clear_stale_carries(2000).unwrap(), 1);
+        // The old card is still a card, to be answered whenever: without what it held.
+        let old = store.action("old").unwrap().unwrap();
+        assert_eq!(old.checkpoint, None);
+        assert!(store.action("new").unwrap().unwrap().checkpoint.is_some());
+        // A parked task's own checkpoint isn't this one's to clear.
+        assert!(store.parked("parked").unwrap().unwrap().checkpoint.is_some());
+        // A card that was claimed and then couldn't be acted on goes back whole.
+        let card = store.action("new").unwrap().unwrap();
+        assert!(store.remove_pending("new").unwrap());
+        assert!(store.action("new").unwrap().is_none());
+        store.restore_action(&card).unwrap();
+        let back = store.action("new").unwrap().unwrap();
+        assert_eq!(
+            (&back.checkpoint, back.created, &back.run),
+            (&card.checkpoint, card.created, &card.run)
+        );
+        // Twice does no harm.
+        store.restore_action(&card).unwrap();
+    }
+
+    #[test]
+    fn what_checkpoints_removed_is_kept_only_while_the_task_can_look_back() {
+        use crate::checkpoint::Entry;
+        let dir = std::env::temp_dir().join(format!("agentd-archive-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agentd.db");
+        let store = Store::open(&path).unwrap();
+        let entry = |tool: Option<&str>, content: &str| Entry {
+            tool: tool.map(String::from),
+            args: "{}".into(),
+            content: content.into(),
+        };
+        let kept = |store: &Store, run: &str| store.archived(run).unwrap().len();
+        for run in ["done", "failed", "stopped", "waiting", "crashed", "deleted"] {
+            store.start_run(run, "x", None, "m", "v", None).unwrap();
+            store
+                .archive(
+                    run,
+                    1,
+                    &[entry(Some("read_text"), "a page"), entry(None, "a thought")],
+                )
+                .unwrap();
+        }
+        // In order, with which checkpoint removed each.
+        store
+            .archive("done", 2, &[entry(Some("run_shell"), "output")])
+            .unwrap();
+        let rows = store.archived("done").unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.checkpoint, r.tool.as_deref(), r.content.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (1, Some("read_text"), "a page"),
+                (1, None, "a thought"),
+                (2, Some("run_shell"), "output")
+            ]
+        );
+        // One task's is never another's.
+        assert_eq!(kept(&store, "failed"), 2);
+        // However a task ends, it goes.
+        store.finish_run("done", "done", 3, None, "Done.").unwrap();
+        store.fail_run("failed", "It broke off.").unwrap();
+        store.set_run_status("stopped", "cancelled").unwrap();
+        for run in ["done", "failed", "stopped"] {
+            assert_eq!(kept(&store, run), 0, "{run}");
+        }
+        // Waiting on a card isn't an end; nor is carrying on after it.
+        store.set_run_status("waiting", "waiting").unwrap();
+        store.set_run_status("waiting", "running").unwrap();
+        assert_eq!(kept(&store, "waiting"), 2);
+        // A deleted conversation's tasks leave nothing.
+        store.create_session("s1", "A chat", 1).unwrap();
+        store
+            .read(|conn| Ok(conn.execute("UPDATE runs SET session = 's1' WHERE id = 'deleted'", [])?))
+            .unwrap();
+        store.delete_session("s1", 2).unwrap();
+        assert_eq!(kept(&store, "deleted"), 0);
+        // A task that ended without a word (agentd was killed) is caught at the next start.
+        store
+            .read(|conn| Ok(conn.execute("UPDATE runs SET status = 'interrupted' WHERE id = 'crashed'", [])?))
+            .unwrap();
+        assert_eq!(kept(&store, "crashed"), 2);
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(kept(&store, "crashed"), 0);
+        assert_eq!(kept(&store, "waiting"), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

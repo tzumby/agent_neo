@@ -33,7 +33,7 @@ Reply with only a JSON object:
 \"advice\": \"one or two sentences for the agent (nudge or stuck), else empty\"}";
 
 /// The calls the digest shows, at most, and how much of each.
-const MAX_CALLS: usize = 40;
+pub(crate) const MAX_CALLS: usize = 40;
 const ARGS_CHARS: usize = 200;
 const RESULT_CHARS: usize = 300;
 const TEXT_CHARS: usize = 300;
@@ -72,6 +72,9 @@ pub struct Digest<'a> {
     pub steps: u32,
     pub minutes: u64,
     pub steps_since: u32,
+    /// What it did since the last check that's no longer in the conversation
+    /// (a checkpoint removed it): `activity`'s lines, oldest first.
+    pub carried: &'a [String],
     /// The conversation since the last check (assistant turns and tool results).
     pub since: &'a [Value],
     /// The last check's verdict and advice, if it wasn't "progressing".
@@ -97,7 +100,8 @@ impl Digest<'_> {
         if let Some(previous) = self.previous {
             out.push_str(&format!("\nThe last check said: {previous}\n"));
         }
-        let lines = activity(self.since);
+        let mut lines = self.carried.to_vec();
+        lines.extend(activity(self.since));
         let skipped = lines.len().saturating_sub(MAX_CALLS);
         out.push_str("\nWhat it did since the last check");
         if skipped > 0 {
@@ -118,7 +122,7 @@ impl Digest<'_> {
 }
 
 /// One entry per tool call (with its result) or text the agent wrote.
-fn activity(messages: &[Value]) -> Vec<String> {
+pub(crate) fn activity(messages: &[Value]) -> Vec<String> {
     let mut results = std::collections::HashMap::new();
     for message in messages.iter().filter(|m| m["role"] == "tool") {
         if let Some(id) = message["tool_call_id"].as_str() {
@@ -156,16 +160,22 @@ fn one_line(text: &str, chars: usize) -> String {
     }
 }
 
-/// The supervisor's request: no tools, just its verdict.
+/// The supervisor's request: no tools, just its verdict. On Claude at low
+/// effort (claude.rs): it reads a page of notes and picks one of three words,
+/// which doesn't need the thinking a task's own turns get.
 pub fn request(model: &str, digest: &str) -> Value {
-    json!({
+    let mut request = json!({
         "model": model,
         "messages": [
             {"role": "system", "content": SYSTEM},
             {"role": "user", "content": digest},
         ],
         "max_tokens": MAX_TOKENS,
-    })
+    });
+    if model.starts_with("claude-") {
+        request["claude_effort"] = json!("low");
+    }
+    request
 }
 
 /// The verdict in the supervisor's reply, or None if there isn't a usable one.
@@ -213,6 +223,18 @@ mod tests {
     }
 
     #[test]
+    fn a_check_on_claude_runs_at_low_effort() {
+        let check = request("claude-opus-5-5", "The user's request: x");
+        assert_eq!(check["claude_effort"], "low");
+        assert_eq!(
+            crate::claude::request(&check)["output_config"],
+            json!({"effort": "low"})
+        );
+        // Another provider's model is sent nothing of Claude's.
+        assert!(request("zai-org/GLM-5.3", "x").get("claude_effort").is_none());
+    }
+
+    #[test]
     fn the_digest_shows_the_request_plan_and_recent_calls() {
         let plan = plan::parse(&json!({"items": [
             {"step": "Build", "status": "in_progress"}, {"step": "Deploy", "status": "pending"},
@@ -232,6 +254,7 @@ mod tests {
             steps: 120,
             minutes: 34,
             steps_since: 46,
+            carried: &["- open_url {\"url\": \"https://ci.example\"} → the build page".to_string()],
             since: &since,
             previous: Some("nudge: Read the error first."),
         }
@@ -240,7 +263,8 @@ mod tests {
         assert!(text.contains("Working for 34 min, 120 steps in all, 46 since the last check."));
         assert!(text.contains("[in progress] Build\n[ ] Deploy"));
         assert!(text.contains("The last check said: nudge: Read the error first."));
-        assert!(text.contains("(the last 40; 6 earlier ones left out)"));
+        // 45 calls and a reply still in the conversation, and one before a checkpoint.
+        assert!(text.contains("(the last 40; 7 earlier ones left out)"));
         assert!(text.contains("- run_shell {\"command\": \"npm run build\"} → error: missing module"));
         assert!(text.trim_end().ends_with("- wrote: Still failing."));
     }

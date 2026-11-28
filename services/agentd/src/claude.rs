@@ -24,6 +24,29 @@ const DECLINED: &str = "The model declined to continue with this request.";
 /// Stands in for content a message must have but doesn't.
 const NOTHING: &str = "…";
 
+/// The effort levels a task's model can be set to (Settings).
+pub const EFFORTS: [&str; 3] = ["low", "medium", "high"];
+
+/// Whether a model's requests name an effort: Claude's Opus models. The
+/// helper (Haiku) runs at its own default.
+pub fn takes_effort(model: &str) -> bool {
+    model.starts_with("claude-opus")
+}
+
+/// The effort a model's tasks run at when the user hasn't picked one, for
+/// the models that take it. Opus 5.5 at `medium`: its own default, where
+/// Anthropic suggests starting agents on it, and about a third cheaper a task
+/// than `high` in their runs for a few points of pass rate on hard coding
+/// work. Opus 4.6 at `high`, its default and what Anthropic suggests for
+/// agentic work on it.
+pub fn default_effort(model: &str) -> Option<&'static str> {
+    match model {
+        "claude-opus-5-5" => Some("medium"),
+        model if takes_effort(model) => Some("high"),
+        _ => None,
+    }
+}
+
 /// Opus 5.5: refusal fallbacks (a policy decline is retried on the model the
 /// API picks, in the same call), and replayed thinking that's dropped rather
 /// than refused when agentd's own edits to the history (trimmed tool output,
@@ -100,21 +123,45 @@ pub fn request(body: &Value) -> Value {
     // guard.rs), the turn's breakpoint finds no entry to read within its
     // 20-block lookback, and without these the whole prompt would be written
     // again. Two of them: the tools and the rules every task shares, which
-    // the next task reads (if it starts within the cache's 5 minutes), then
-    // this task's time and memories.
+    // the next task reads, then this task's time and memories.
+    //
+    // The first is kept an hour for a chat task (`claude_long_prefix`), not
+    // the usual 5 minutes: someone at the chat sends a message every few
+    // minutes, and each task would otherwise write the tools and rules again
+    // (about two thirds of its first prompt) at 1.25 times the input price.
+    // An hour's entry costs 2 times to write and a twentieth to a tenth to
+    // read, and each read keeps it for another hour. The longer entry has to
+    // come first, which it does.
     if !system.is_empty() {
         let text = system.join("\n\n");
-        let block =
-            |text: &str| json!({"type": "text", "text": text, "cache_control": {"type": "ephemeral"}});
+        let block = |text: &str, cache: Value| json!({"type": "text", "text": text, "cache_control": cache});
+        let short = || json!({"type": "ephemeral"});
+        let shared = if body["claude_long_prefix"] == true {
+            json!({"type": "ephemeral", "ttl": "1h"})
+        } else {
+            short()
+        };
         out["system"] = match text.find(crate::tools::TASK_PART) {
-            Some(at) if at > 0 => json!([block(&text[..at]), block(text[at..].trim_start())]),
-            _ => json!([block(&text)]),
+            Some(at) if at > 0 => {
+                json!([
+                    block(&text[..at], shared),
+                    block(text[at..].trim_start(), short())
+                ])
+            }
+            _ => json!([block(&text, short())]),
         };
     }
-    // Agentic work, at the effort Anthropic suggests for it (Opus 5.5's
-    // default is a level lower).
-    if model.starts_with("claude-opus") {
-        out["output_config"] = json!({"effort": "high"});
+    // How hard the model works on each reply: the task's effort
+    // (`claude_effort`: the user's pick in Settings or the model's default
+    // here, settled when the task starts), `low` for the supervisor's check.
+    // A request that names none is from a task parked before 0.27.0, or
+    // memory tidy-up on an Opus model: `high`, as every request was then.
+    if takes_effort(model) {
+        let effort = body["claude_effort"]
+            .as_str()
+            .filter(|effort| EFFORTS.contains(effort))
+            .unwrap_or("high");
+        out["output_config"] = json!({"effort": effort});
     }
     let tools: Vec<Value> = body["tools"]
         .as_array()
@@ -201,15 +248,24 @@ pub fn reply(response: &Value) -> Value {
     let count = |key: &str| usage[key].as_u64().unwrap_or(0);
     let read = count("cache_read_input_tokens");
     let written = count("cache_creation_input_tokens");
+    // The part of it written for an hour, which costs more (llm.rs `prices`).
+    let written_1h = usage["cache_creation"]["ephemeral_1h_input_tokens"]
+        .as_u64()
+        .unwrap_or(0);
     json!({
         "id": response["id"],
         "diagnostics": response["diagnostics"],
+        // Opus 5.5: the thinking blocks the API dropped because agentd
+        // changed what came before them (telemetry.rs).
+        "input_transformations": response["input_transformations"],
         "model": response["model"],
         "choices": [{"message": message, "finish_reason": finish}],
         "usage": {
             "prompt_tokens": count("input_tokens") + read + written,
             "completion_tokens": count("output_tokens"),
-            "prompt_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
+            "prompt_tokens_details": {
+                "cached_tokens": read, "cache_write_tokens": written, "cache_write_1h_tokens": written_1h,
+            },
         },
     })
 }
@@ -395,6 +451,30 @@ mod tests {
         );
         // With the turn's own, three breakpoints of the four allowed.
         assert_eq!(out["cache_control"], cached);
+        // A chat task's tools and rules are kept an hour, for its next task:
+        // the longer entry first, the rest as before.
+        let chat = request(
+            &json!({"model": "claude-opus-5-5", "claude_long_prefix": true, "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": "hi"},
+            ]}),
+        );
+        assert_eq!(
+            chat["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(chat["system"][0]["text"], out["system"][0]["text"]);
+        assert_eq!(chat["system"][1], out["system"][1]);
+        assert_eq!(chat["cache_control"], cached);
+        assert!(chat.get("claude_long_prefix").is_none());
+        // A prompt with no part of its own (the supervisor's): 5 minutes.
+        let whole = request(
+            &json!({"model": "claude-opus-5-5", "claude_long_prefix": true, "messages": [
+                {"role": "system", "content": "You check on an agent."},
+                {"role": "user", "content": "hi"},
+            ]}),
+        );
+        assert_eq!(whole["system"][0]["cache_control"], cached);
     }
 
     #[test]
@@ -428,6 +508,7 @@ mod tests {
         );
         assert_eq!(out["max_tokens"], 16_000);
         assert_eq!(out["thinking"], json!({"type": "adaptive"}));
+        // It names no effort (a task from before 0.27.0): high, as then.
         assert_eq!(out["output_config"]["effort"], "high");
         assert_eq!(out["cache_control"], json!({"type": "ephemeral"}));
         assert_eq!(out["tool_choice"], json!({"type": "auto"}));
@@ -480,6 +561,35 @@ mod tests {
     }
 
     #[test]
+    fn an_opus_request_runs_at_its_tasks_effort() {
+        let asked = |model: &str, effort: Value| {
+            let mut body = json!({"model": model, "messages": [{"role": "user", "content": "hi"}]});
+            if !effort.is_null() {
+                body["claude_effort"] = effort;
+            }
+            request(&body)
+        };
+        for effort in EFFORTS {
+            let out = asked("claude-opus-5-5", json!(effort));
+            assert_eq!(out["output_config"], json!({"effort": effort}));
+            assert!(out.get("claude_effort").is_none());
+        }
+        // Not one of the three: as if it named none.
+        assert_eq!(
+            asked("claude-opus-5-5", json!("max"))["output_config"]["effort"],
+            "high"
+        );
+        // The helper names none whatever it's asked.
+        assert!(asked(HELPER, json!("low")).get("output_config").is_none());
+        // What a task runs at when the user hasn't picked.
+        assert_eq!(default_effort("claude-opus-5-5"), Some("medium"));
+        assert_eq!(default_effort("claude-opus-4-6"), Some("high"));
+        assert_eq!(default_effort(HELPER), None);
+        assert_eq!(default_effort("zai-org/GLM-5.3"), None);
+        assert!(MODELS.iter().all(|model| default_effort(model).is_some()));
+    }
+
+    #[test]
     fn a_turn_asks_why_the_cache_missed() {
         let first = request(
             &json!({"model": "claude-opus-4-6", "claude_previous_message": null,
@@ -514,7 +624,8 @@ mod tests {
                 {"type": "text", "text": "Reading it now."},
                 {"type": "tool_use", "id": "toolu_01", "name": "read_text", "input": {"max_chars": 500}},
             ],
-            "usage": {"input_tokens": 10, "cache_creation_input_tokens": 1000, "cache_read_input_tokens": 9000, "output_tokens": 50},
+            "usage": {"input_tokens": 10, "cache_creation_input_tokens": 1000, "cache_read_input_tokens": 9000, "output_tokens": 50,
+                      "cache_creation": {"ephemeral_5m_input_tokens": 300, "ephemeral_1h_input_tokens": 700}},
         });
         let out = reply(&response);
         let message = &out["choices"][0]["message"];
@@ -528,6 +639,10 @@ mod tests {
         assert_eq!(out["usage"]["prompt_tokens"], 10_010);
         assert_eq!(out["usage"]["prompt_tokens_details"]["cached_tokens"], 9000);
         assert_eq!(out["usage"]["prompt_tokens_details"]["cache_write_tokens"], 1000);
+        assert_eq!(
+            out["usage"]["prompt_tokens_details"]["cache_write_1h_tokens"],
+            700
+        );
         assert_eq!(out["usage"]["completion_tokens"], 50);
         // Next turn: the thinking block and its signature, unchanged.
         let next = request(&json!({"model": "claude-opus-4-6", "messages": [

@@ -536,8 +536,7 @@ mod tests {
             .unwrap();
         let usage = crate::llm::Usage {
             input: 1_000_000,
-            cached: 0,
-            output: 0,
+            ..Default::default()
         };
         agent
             .store

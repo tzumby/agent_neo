@@ -107,18 +107,20 @@ impl Agent {
         text: String,
         by: Option<String>,
     ) -> Result<Posted, PostError> {
-        self.post_to(session, text, by, None)
+        self.post_to(session, text, by, None, None)
     }
 
     /// `post`; `tab`: the window it carries on in ("I'm done" after a
     /// scheduled run kept one), which becomes the conversation's when it
-    /// starts.
+    /// starts. `carry`: what the task that asked for the user left for this
+    /// one, from its Action needed card.
     pub(crate) fn post_to(
         self: &Arc<Self>,
         session: &str,
         text: String,
         by: Option<String>,
         tab: Option<String>,
+        carry: Option<String>,
     ) -> Result<Posted, PostError> {
         let row = match self.store.session(session) {
             Ok(Some(row)) if row.deleted.is_none() && !row.archived => row,
@@ -163,13 +165,21 @@ impl Agent {
             if let Some(tab) = &tab {
                 self.adopt_window(session, tab);
             }
-            self.spawn_task(task.clone(), text, by, session.to_string());
+            self.spawn_task(task.clone(), text, by, session.to_string(), carry);
             return Ok(Posted::Started(task));
         }
         let id = short_id();
         let position = self
             .store
-            .queue_message(&id, session, &text, by.as_deref(), tab.as_deref(), now)
+            .queue_message(
+                &id,
+                session,
+                &text,
+                by.as_deref(),
+                tab.as_deref(),
+                carry.as_deref(),
+                now,
+            )
             .map_err(PostError::Failed)?;
         drop(lanes);
         tracing::info!(%session, queued = %id, position, "message queued");
@@ -229,7 +239,7 @@ impl Agent {
             if let Some(tab) = &next.tab {
                 self.adopt_window(&next.session, tab);
             }
-            self.spawn_task(task, next.text, next.by, next.session);
+            self.spawn_task(task, next.text, next.by, next.session, next.carry);
         }
     }
 
@@ -1231,12 +1241,19 @@ mod tests {
         assert_eq!(tab(&agent).as_deref(), Some("W1"));
         assert!(agent.foreign_tabs().contains(&"W2".to_string()));
         assert_eq!(agent.session_view(&c1).unwrap()["needs_you"], "action");
-        // "I'm done" while it works: the resume queues, its window with it.
+        // "I'm done" while it works: the resume queues, its window with it,
+        // and what the run left on its card for the task that carries on.
+        let left = r#"{"plan":[],"tainted":true,"log":["- open_url {} → Build | https://ci.example"]}"#;
+        agent.store.set_action_carry("act1", left).unwrap();
         agent.post(&c1, "hold on".into(), None).unwrap();
         let (id, _) = queued(
             agent
                 .resolve_action("act1", true, None)
                 .map_err(|_| PostError::NotFound),
+        );
+        assert_eq!(
+            agent.store.queued_in(&c1).unwrap()[0].carry.as_deref(),
+            Some(left)
         );
         assert_eq!(tab(&agent).as_deref(), Some("W1"), "W1 is in use");
         gate.add_permits(1);

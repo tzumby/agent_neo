@@ -55,6 +55,18 @@ try:
 except sqlite3.OperationalError:
     out["error"] = "no telemetry on this desktop yet: agentd 0.23.0 and later record it"
 else:
+    # agentd 0.27.0 and later: the thinking blocks a call lost to an edit.
+    try:
+        db.execute("SELECT thinking_dropped FROM model_calls LIMIT 0")
+        DROPPED = "SUM(m.thinking_dropped)"
+    except sqlite3.OperationalError:
+        DROPPED = "NULL"
+    # agentd 0.28.0 and later: the messages a checkpoint removed before a call.
+    try:
+        db.execute("SELECT folded FROM model_calls LIMIT 0")
+        FOLDED, UNFOLDED = "SUM(m.folded > 0)", " AND COALESCE(m.folded, 0) = 0"
+    except sqlite3.OperationalError:
+        FOLDED, UNFOLDED = "NULL", ""
     if args["mode"] == "summary":
         out["tasks"] = rows(
             "SELECT m.run, r.started, m.model, r.status, r.kind, SUM(m.kind = 'turn') AS turns,"
@@ -62,7 +74,9 @@ else:
             " MAX(m.plan_step) AS plan_steps, SUM(m.prompt_tokens) AS prompt, SUM(m.cache_read) AS read,"
             " SUM(m.cache_write) AS written, SUM(m.output_tokens) AS output, SUM(m.cost) AS cost,"
             " MAX(m.prompt_tokens) AS max_prompt, SUM(m.cache_miss LIKE '%changed') AS misses,"
-            " SUM(m.kept < m.previous) AS edits, SUM(m.calls > 1) AS batched, SUM(m.ms) AS ms"
+            " SUM(m.kept < m.previous" + UNFOLDED + ") AS edits, SUM(m.calls > 1) AS batched, SUM(m.ms) AS ms,"
+            " (SELECT f.cache_read FROM model_calls f WHERE f.run = m.run ORDER BY f.id LIMIT 1) AS first_read,"
+            " " + DROPPED + " AS dropped, " + FOLDED + " AS checkpoints"
             " FROM model_calls m LEFT JOIN runs r ON r.id = m.run"
             " WHERE m.at >= " + CUTOFF + " GROUP BY m.run ORDER BY MIN(m.id)",
             (SINCE,),
@@ -188,19 +202,24 @@ def summary(instance: str, days: int) -> None:
         rows.append([
             t["run"], local(t["started"]), (t["model"] or "?").removeprefix("claude-"), t["status"] or "?",
             t["turns"], t["tools"], t["plan_steps"] or "-", k(prompt), pct(t["read"] or 0, prompt),
-            k(t["written"]), k(t["output"]), usd(t["cost"]), k(t["max_prompt"]), t["misses"], t["edits"],
+            k(t["written"]), k(t["output"]), usd(t["cost"]), k(t["max_prompt"]), k(t.get("first_read")),
+            t["misses"], t["edits"], "-" if t.get("dropped") is None else t["dropped"],
+            "-" if t.get("checkpoints") is None else t["checkpoints"],
             t["batched"], f"{(t['ms'] or 0) / 60000:.1f}",
         ])
     table(
         ["task", "started", "model", "status", "turns", "tools", "plan", "prompt", "read", "written", "out",
-         "cost", "max", "misses", "edits", "batched", "model min"],
+         "cost", "max", "warm", "misses", "edits", "dropped", "ckpts", "batched", "model min"],
         rows,
-        right=set(range(4, 17)),
+        right=set(range(4, 20)),
     )
     total = sum(t["cost"] or 0 for t in tasks)
     print(f"\n{len(tasks)} tasks, {usd(total)}. prompt: tokens sent over all calls; read: the share read from"
-          " the cache; written: tokens written to it (Claude); misses: calls the cache said changed; edits:"
-          " calls after agentd changed an earlier message; batched: turns with more than one call.")
+          " the cache; written: tokens written to it (Claude); warm: what the task's first call read from"
+          " the cache (0: it wrote the tools and rules again); misses: calls the cache said changed; edits:"
+          " calls after agentd changed an earlier message, not counting checkpoints; dropped: thinking blocks"
+          " the model lost to such edits (Opus 5.5); ckpts: checkpoints, where the conversation was shortened"
+          " to the model's notes; batched: turns with more than one call.")
     print("One task call by call: make agentd-telemetry TASK=<task>")
 
 
@@ -230,18 +249,21 @@ def detail(instance: str, task: str, days: int) -> None:
         previous_at = at
         wait = "" if wait == "" or wait < 30 else f"{wait / 60:.1f}m" if wait >= 60 else f"{wait:.0f}s"
         kept = "-" if c["kept"] is None else f"{c['kept']}/{c['previous']}"
-        if c["kept"] is not None and c["kept"] < c["previous"]:
+        if c["kept"] is not None and c["kept"] < c["previous"] and not c.get("folded"):
             kept += "*"
         rows.append([
             c["step"], c["kind"], c["plan_step"] or "-", wait, f"{c['ms'] / 1000:.1f}", k(c["prompt_tokens"]),
             k(c["cache_read"]), k(c["cache_write"]), k(c["output_tokens"]), usd(c["cost"]), kept,
-            c["cut"] or "", (c["cache_miss"] or "").removesuffix("_changed"), c["tools"],
+            c["cut"] or "", c.get("folded") or "", c.get("thinking_dropped") or "",
+            (c["cache_miss"] or "").removesuffix("_changed"), c["tools"],
         ])
-    table(["step", "kind", "plan", "wait", "s", "prompt", "read", "write", "out", "cost", "kept", "cut", "miss",
-           "tools"], rows, right=set(range(2, 12)))
+    table(["step", "kind", "plan", "wait", "s", "prompt", "read", "write", "out", "cost", "kept", "cut", "ckpt",
+           "drop", "miss", "tools"], rows, right=set(range(2, 14)))
     print("wait: time since the previous call's reply, when 30 s or more (past 5 minutes the cache has"
           " expired). kept: messages unchanged from the previous call / how many it had; * marks an edit"
-          " agentd made. cut: old tool results cut before it. miss: the cache's reason (Claude).")
+          " agentd made. cut: old tool results cut before it. ckpt: messages a checkpoint replaced with the"
+          " model's notes before it. drop: thinking blocks the model lost to an edit (Opus 5.5). miss: the"
+          " cache's reason (Claude).")
 
     plan: dict[int | None, list[dict]] = {}
     for c in calls:

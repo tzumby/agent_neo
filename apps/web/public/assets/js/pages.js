@@ -392,12 +392,30 @@ export function mountSettings(store, view, session) {
       ? providers.map((p) => h("optgroup", { label: p.key ? p.name : `${p.name}: needs a key` }, (p.models || []).map(option)))
       : models.map(option));
     const keyPrompt = h("div", { class: "model-key-prompt", hidden: true });
+    // Effort (agentd 0.27.0), for a model that takes one (`effort_default`
+    // says what Automatic means for it; null, or an older desktop: hidden).
+    const autoEffort = (now) => `Automatic (${now.effort_default || "the model's own"})`;
+    const effort = h("select", { class: "field" },
+      [["auto", autoEffort(settings)], ["low", "Low"], ["medium", "Medium"], ["high", "High"]].map(([value, label]) =>
+        h("option", { value, selected: value === (settings.effort || "auto") }, label)));
+    const effortRow = h("div", { hidden: !settings.effort_default },
+      h("label", { class: "label" }, "Effort", effort),
+      h("p", { class: "muted" }, "How hard the model works on each step. Lower is faster and costs less; higher is more thorough on hard tasks. It applies to the tasks you start from now on."));
+    const syncEffort = (now) => {
+      effort.value = now.effort || "auto";
+      effort.options[0].textContent = autoEffort(now);
+      effortRow.hidden = !now.effort_default;
+    };
     const actions = h("input", { type: "checkbox", checked: settings.allow_actions === true });
     // Pixel input (agentd 0.24.0), on a desktop with native apps only.
     const pixelCost = "It costs more: each screenshot adds about 1,500 tokens to every later step of the task, so tasks that use it can cost several times as much. Only Claude and Kimi-K3 get screenshots.";
     const pixel = settings.pixel_input_available
       ? h("input", { type: "checkbox", checked: settings.pixel_input === true })
       : null;
+    // Checkpoints on long tasks (agentd 0.28.0).
+    const checkpoints = settings.checkpoints === undefined
+      ? null
+      : h("input", { type: "checkbox", checked: settings.checkpoints === true });
     const autoApprove = h("input", {
       type: "checkbox", checked: settings.auto_approve === true,
       disabled: !settings.auto_approve && settings.auto_approve_version === undefined,
@@ -413,7 +431,12 @@ export function mountSettings(store, view, session) {
       }
       if (await store.reloadStatus()) sync(store.status.settings || {});
     };
-    const syncModel = (now) => { if (now.model) model.value = now.model; };
+    // Another model may take no effort, or another by default.
+    const syncModel = (now) => {
+      if (now.model) model.value = now.model;
+      syncEffort(now);
+    };
+    effort.addEventListener("change", () => save(() => store.api.updateSettings({ effort: effort.value }), syncEffort));
     model.addEventListener("change", () => {
       const wanted = model.value;
       const provider = providerOf(status, wanted);
@@ -448,6 +471,8 @@ export function mountSettings(store, view, session) {
       save(() => store.api.updateSettings({ pixel_input: pixel.checked }),
         (now) => { pixel.checked = now.pixel_input === true; });
     });
+    checkpoints?.addEventListener("change", () => save(() => store.api.updateSettings({ checkpoints: checkpoints.checked }),
+      (now) => { checkpoints.checked = now.checkpoints === true; }));
     autoApprove.addEventListener("change", async () => {
       const enabled = autoApprove.checked;
       if (enabled && !confirm(`Turn on Auto approve?\n\n${autoApproveDescription}`)) {
@@ -478,6 +503,7 @@ export function mountSettings(store, view, session) {
         h("h2", { class: "page-h2" }, "Agent"),
         h("label", { class: "label" }, "Model", model),
         keyPrompt,
+        effortRow,
         h("label", { class: "toggle" }, actions,
           h("span", null, h("span", { class: "strong" }, "Browser actions"),
             h("span", { class: "muted block" }, "Lets the agent ask before typing, clicking, or pressing a key in your desktop's browser and apps."))),
@@ -485,6 +511,9 @@ export function mountSettings(store, view, session) {
           h("span", null, h("span", { class: "strong" }, "Pixel input"),
             h("span", { class: "muted block" }, "For desktop apps that don't show the agent their buttons and fields, like drawing canvases: it looks at screenshots of the desktop and asks before clicking at points. Web pages never need it."),
             h("span", { class: "cost-warning block" }, pixelCost))),
+        checkpoints && h("label", { class: "toggle" }, checkpoints,
+          h("span", null, h("span", { class: "strong" }, "Checkpoints on long tasks"),
+            h("span", { class: "muted block" }, "Every step re-reads the whole task so far. With this on, the agent writes notes when a task gets long, and the earlier pages and output are left out of what it re-reads; it can still search them. Long tasks cost less. It applies to the tasks you start from now on."))),
         h("label", { class: "toggle" }, autoApprove,
           h("span", null, h("span", { class: "strong" }, "Auto approve"),
             h("span", { class: "muted block" }, autoApproveDescription)))),

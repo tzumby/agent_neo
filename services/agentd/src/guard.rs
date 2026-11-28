@@ -50,6 +50,8 @@ pub fn carries_outside_content(tool: &str) -> bool {
             | "app_act"
             | "app_gui"
             | "app_zoom"
+            // What a checkpoint removed from the conversation: those same pages and output.
+            | "look_back"
     )
 }
 
@@ -61,12 +63,22 @@ pub fn label_untrusted(tool: &str, result: String) -> String {
     }
     let source = if tool == "run_shell" {
         "command output"
+    } else if tool == "look_back" {
+        "removed from this conversation"
     } else if tool.starts_with("app_") {
         "desktop app"
     } else {
         "web page"
     };
-    let body = result.replace("</untrusted", "<\\/untrusted");
+    untrusted(source, &result)
+}
+
+/// `body` wrapped as outside content from `source`: for a tool's result, and
+/// for anything agentd puts in front of the model again that outside content
+/// shaped (its log of a task's earlier calls). A closing tag inside can't
+/// end the wrapper early.
+pub fn untrusted(source: &str, body: &str) -> String {
+    let body = body.replace("</untrusted", "<\\/untrusted");
     format!("<untrusted source=\"{source}\">\n{body}\n</untrusted>")
 }
 

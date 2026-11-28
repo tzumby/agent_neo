@@ -45,8 +45,9 @@ pub fn prices(model: &str) -> Option<(f64, f64, f64)> {
         "zai.glm-4.7-flash" => Some((0.07, 0.07, 0.40)),
         // Anthropic (2026-11-03). The whole prompt is cached (claude.rs), so
         // the input that isn't read from the cache is written to it: priced
-        // as a cache write, 1.25 times the base input price. Haiku 5.5's is
-        // for prompts up to 100K tokens.
+        // as a cache write, 1.25 times the base input price (what's written
+        // for an hour costs 2 times: `Usage::cost`). Haiku 5.5's is for
+        // prompts up to 100K tokens.
         "claude-opus-4-6" => Some((6.25, 0.50, 25.00)),
         "claude-opus-5-5" => Some((5.00, 0.20, 20.00)),
         "claude-haiku-5-5" => Some((0.125, 0.01, 0.50)),
@@ -470,20 +471,41 @@ pub struct Usage {
     pub input: u64,
     pub cached: u64,
     pub output: u64,
+    /// Of the input, what Claude's prompt cache wrote for an hour (a chat
+    /// task's tools and rules, claude.rs): it costs more than the rest.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub written_1h: u64,
 }
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// An hour's cache write costs 2 times the base input price, and `prices`
+/// has Claude's input at 1.25 times (a 5-minute write): 0.6 of that on top.
+const WRITE_1H_EXTRA: f64 = 2.0 / 1.25 - 1.0;
 
 impl Usage {
     pub fn add(&mut self, usage: Option<&Value>) {
         let Some(u) = usage else { return };
+        let details = &u["prompt_tokens_details"];
         self.input += u["prompt_tokens"].as_u64().unwrap_or(0);
-        self.cached += u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+        self.cached += details["cached_tokens"].as_u64().unwrap_or(0);
         self.output += u["completion_tokens"].as_u64().unwrap_or(0);
+        self.written_1h += details["cache_write_1h_tokens"].as_u64().unwrap_or(0);
     }
 
     pub fn cost(&self, model: &str) -> Option<f64> {
         let (price_in, price_cached, price_out) = prices(model)?;
         let uncached = self.input.saturating_sub(self.cached) as f64;
-        Some((uncached * price_in + self.cached as f64 * price_cached + self.output as f64 * price_out) / 1e6)
+        let written_1h = self.written_1h as f64 * price_in * WRITE_1H_EXTRA;
+        Some(
+            (uncached * price_in
+                + written_1h
+                + self.cached as f64 * price_cached
+                + self.output as f64 * price_out)
+                / 1e6,
+        )
     }
 }
 
@@ -520,6 +542,34 @@ mod tests {
         for provider in Provider::ALL {
             assert_eq!(Provider::parse(provider.id()), Some(provider));
         }
+    }
+
+    #[test]
+    fn what_the_cache_wrote_for_an_hour_costs_two_times_the_input_price() {
+        // A chat task's first call on Opus 5.5: 10,000 tokens of tools and
+        // rules written for an hour ($8 per million), 5,000 more for 5
+        // minutes ($5), 5,000 read ($0.20), 1,000 out ($20).
+        let mut usage = Usage::default();
+        usage.add(Some(&serde_json::json!({
+            "prompt_tokens": 20_000, "completion_tokens": 1_000,
+            "prompt_tokens_details": {"cached_tokens": 5_000, "cache_write_tokens": 15_000, "cache_write_1h_tokens": 10_000},
+        })));
+        assert_eq!(usage.written_1h, 10_000);
+        let cost = usage.cost("claude-opus-5-5").unwrap();
+        assert!((cost - (0.08 + 0.025 + 0.001 + 0.02)).abs() < 1e-9, "{cost}");
+        // Kept with the task, and left out when there's none (older apps and
+        // checkpoints read it either way).
+        let saved = serde_json::to_value(&usage).unwrap();
+        assert_eq!(saved["written_1h"], 10_000);
+        assert!(
+            serde_json::to_value(Usage::default())
+                .unwrap()
+                .get("written_1h")
+                .is_none()
+        );
+        let old: Usage =
+            serde_json::from_value(serde_json::json!({"input": 1, "cached": 0, "output": 2})).unwrap();
+        assert_eq!(old.written_1h, 0);
     }
 
     #[test]

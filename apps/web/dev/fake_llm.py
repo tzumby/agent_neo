@@ -14,6 +14,10 @@ last user message, with no real model and no key.
   more cards)
 - "keep checking": reads the same page over and over (the supervisor finds it
   stuck: run.sh has it check every 6 steps)
+- "long job": writes a lot at each step, so that with Checkpoints on (Settings)
+  agentd asks for notes; it saves them, carries on from the checkpoint and
+  looks back at what was removed (run.sh makes a checkpoint come early). With
+  them off it answers after eight steps
 - anything else: a Markdown answer with a table, a list and code
 
 It also answers agentd's supervisor (a system prompt starting "(agentd
@@ -132,8 +136,9 @@ def reply(messages, tools=(), body=None):
     if first.get("role") == "system" and str(first.get("content", "")).startswith(SUPERVISOR):
         verdict = STUCK if "keep checking" in (text or "").lower() else PROGRESSING
         return {"role": "assistant", "content": json.dumps(verdict)}
-    # A task stopped (or out of time): what's done and what's left, no tools.
-    if tools and body.get("tool_choice") == "none" and (text or "").startswith("(agentd)"):
+    # A task stopped (or out of time): what's done and what's left, in words
+    # (agentd's note says so; it no longer turns the tools off for it).
+    if (text or "").startswith("(agentd)") and "You can't use tools any more." in text:
         return {"role": "assistant", "content": SUMMARY}
     # The task's own request: agentd's notes to the model (a nudge, the user's
     # "keep going" on a stuck card) don't change what it's doing.
@@ -141,8 +146,12 @@ def reply(messages, tools=(), body=None):
         return m.get("role") == "user" and not str(m.get("content", "")).startswith("(agentd)")
     request = next((m for m in reversed(messages) if own(m)), last_user)
     text = request.get("content") if isinstance(request.get("content"), str) else json.dumps(request.get("content"))
-    text = (text or "").lower()
+    # The user's own words: after "I'm done", agentd adds where the task that
+    # asked for them had got to (its plan and calls), which isn't a request.
+    text = (text or "").split("\n\n(agentd)")[0].lower()
     after_tool = messages and messages[-1].get("role") == "tool"
+    if "long job" in text:
+        return long_job(messages, str(last_user.get("content", "")))
     # agentd asked to plan before the first card: this is the only thing that
     # needs an OK, so the same call again (what a model would do).
     if after_tool and str(messages[-1].get("content", "")).startswith(PLAN_FIRST):
@@ -181,6 +190,29 @@ def reply(messages, tools=(), body=None):
         at = (datetime.datetime.now() + datetime.timedelta(minutes=2)).strftime("%Y-%m-%d %H:%M")
         return call("schedule_task", {"name": "Status check", "prompt": "Check the status page for new incidents since the last check.", "at": at})
     return {"role": "assistant", "content": ANSWER}
+
+
+# agentd's request for notes, and its checkpoint (checkpoint.rs).
+ASK = "(agentd) This conversation has grown long"
+CHECKPOINT = "(agentd) Checkpoint"
+READING = "Reading the release notes, one section at a time, and thinking about what each change means. " * 25
+
+
+def long_job(messages, said):
+    """A task that writes a lot: notes when agentd asks, then on from the checkpoint."""
+    if said.startswith(ASK):
+        return call("save_progress", {"notes": (
+            "Sections 1 to 3 of the release notes are read: nothing in them breaks the build. The changelog is "
+            "at https://example.com/changelog. Next: check what was read once more, then sum up.")})
+    if said.startswith(CHECKPOINT):
+        if messages[-1].get("role") == "tool":
+            found = "my earlier reading" if "removed entries match" in str(messages[-1].get("content", "")) else "nothing"
+            return {"role": "assistant", "content": f"Done after a checkpoint. Looking back found: {found}."}
+        return call("look_back", {"query": "release notes"})
+    # With Checkpoints off agentd never asks: the job ends on its own.
+    if sum(m.get("role") == "tool" for m in messages) >= 8:
+        return {"role": "assistant", "content": "Done, with no checkpoint: turn Checkpoints on in Settings to see one."}
+    return {**call("list_schedules", {}), "content": READING}
 
 
 def call(name, args):

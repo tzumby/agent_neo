@@ -120,9 +120,14 @@ agentd-reset: ## Wipe the agent clean: chat, memories, schedules, keys, and Chro
 agentd-telemetry: ## Where the model tokens go, per task (DAYS=7); one task call by call (TASK=id); all rows to a file (EXPORT=file.json)
 	scripts/agentd-telemetry.py $(INSTANCE) --days $(or $(DAYS),7) $(if $(TASK),--task $(TASK)) $(if $(EXPORT),--export $(EXPORT))
 
-agentd-evals: ## Evals on this machine against Together (cents per scenario): MEMORY_V2=on|off SCENARIO=name MODEL=id PROVIDER=together|bedrock SET=KEY=VALUE
+# The key the evals' provider needs, from the environment or SSM (Bedrock's is
+# made from your AWS credentials by the runner).
+EVAL_KEY_NAME = $(if $(filter anthropic,$(PROVIDER)),ANTHROPIC_API_KEY,TOGETHER_API_KEY)
+EVAL_KEY_PARAM = $(SSM_PREFIX)/llm/$(if $(filter anthropic,$(PROVIDER)),anthropic,together)_api_key
+
+agentd-evals: ## Evals on this machine against the model (cents per scenario): MEMORY_V2=on|off SCENARIO=name MODEL=id PROVIDER=together|bedrock|anthropic SET=KEY=VALUE
 	cd services/agentd && cargo build --quiet
-	$(if $(filter bedrock,$(PROVIDER)),,TOGETHER_API_KEY="$${TOGETHER_API_KEY:-$$(aws ssm get-parameter --name $(SSM_PREFIX)/llm/together_api_key \
+	$(if $(filter bedrock,$(PROVIDER)),,$(EVAL_KEY_NAME)="$${$(EVAL_KEY_NAME):-$$(aws ssm get-parameter --name $(EVAL_KEY_PARAM) \
 	  --with-decryption --query Parameter.Value --output text)}") \
 	  services/agentd/evals/run.py --agentd services/agentd/target/debug/agentd \
 	  --memory-v2 $(or $(MEMORY_V2),off) $(if $(SCENARIO),--scenario $(SCENARIO)) $(if $(MODEL),--model $(MODEL)) \

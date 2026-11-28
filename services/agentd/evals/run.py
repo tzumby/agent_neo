@@ -8,6 +8,7 @@ against a local agentd that calls Together directly, with assertions.
 
     make agentd-evals [MEMORY_V2=on|off] [SCENARIO=name] [MODEL=id]
     make agentd-evals MODEL=zai.glm-4.7-flash PROVIDER=bedrock [BEDROCK_REGION=us-east-1]
+    make agentd-evals MODEL=claude-opus-5-5 PROVIDER=anthropic SCENARIO=name
     evals/run.py --compare OLD.json NEW.json
 
 Each scenario runs against a fresh agentd: its own state directory, headless
@@ -714,7 +715,7 @@ def main():
     parser.add_argument("--agentd", type=Path, help="the agentd binary to test")
     parser.add_argument("--memory-v2", choices=["on", "off"], default="off")
     parser.add_argument("--model", default="zai-org/GLM-5.3")
-    parser.add_argument("--provider", choices=["together", "bedrock"], default="together")
+    parser.add_argument("--provider", choices=["together", "bedrock", "anthropic"], default="together")
     parser.add_argument("--region", default="us-east-1", help="Bedrock's region (--provider bedrock)")
     parser.add_argument("--scenario", default="", help="run only these (comma-separated)")
     parser.add_argument("--keep", action="store_true", help="keep a failed scenario's state and logs")
@@ -733,6 +734,11 @@ def main():
         sys.exit("--agentd is required")
     if args.provider == "bedrock":
         llm = bedrock(args.region, args.model)
+    elif args.provider == "anthropic":
+        # Claude through Anthropic's own API, as a desktop with that key calls it.
+        llm = {"LLM_PROVIDER": "anthropic", "ANTHROPIC_API_KEY": os.environ.get("ANTHROPIC_API_KEY", "")}
+        if not llm["ANTHROPIC_API_KEY"]:
+            sys.exit("ANTHROPIC_API_KEY isn't set (make agentd-evals PROVIDER=anthropic reads it from SSM)")
     else:
         llm = {"TOGETHER_API_KEY": os.environ.get("TOGETHER_API_KEY", "")}
         if not llm["TOGETHER_API_KEY"]:

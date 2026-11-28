@@ -118,7 +118,7 @@ impl Digest<'_> {
 }
 
 /// One entry per tool call (with its result) or text the agent wrote.
-fn activity(messages: &[Value]) -> Vec<String> {
+pub(crate) fn activity(messages: &[Value]) -> Vec<String> {
     let mut results = std::collections::HashMap::new();
     for message in messages.iter().filter(|m| m["role"] == "tool") {
         if let Some(id) = message["tool_call_id"].as_str() {

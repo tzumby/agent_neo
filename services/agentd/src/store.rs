@@ -92,9 +92,14 @@ pub struct QueuedMessage {
     /// where the resume carries on.
     #[serde(skip)]
     pub tab: Option<String>,
+    /// "I'm done" or "Skip": what the task that asked for the user left for
+    /// the one that carries on (its plan and what it had done, agent.rs
+    /// `Carry`), from its Action needed card.
+    #[serde(skip)]
+    pub carry: Option<String>,
 }
 
-const QUEUED_COLUMNS: &str = "id, session, text, by_user, created, tab_target";
+const QUEUED_COLUMNS: &str = "id, session, text, by_user, created, tab_target, carry";
 
 fn queued_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedMessage> {
     Ok(QueuedMessage {
@@ -104,6 +109,7 @@ fn queued_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedMessage
         by: row.get(3)?,
         created: row.get(4)?,
         tab: row.get(5)?,
+        carry: row.get(6)?,
     })
 }
 
@@ -1133,6 +1139,7 @@ impl Store {
 
     /// Queues a message (`tab`: the window it carries on in); its position
     /// in its conversation's queue (1 = next).
+    #[allow(clippy::too_many_arguments)]
     pub fn queue_message(
         &self,
         id: &str,
@@ -1140,13 +1147,14 @@ impl Store {
         text: &str,
         by: Option<&str>,
         tab: Option<&str>,
+        carry: Option<&str>,
         now: i64,
     ) -> Result<i64> {
         self.transact(|tx| {
             tx.execute(
-                "INSERT INTO chat_queue (id, session, text, by_user, created, tab_target)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![id, session, text, by, now, tab],
+                "INSERT INTO chat_queue (id, session, text, by_user, created, tab_target, carry)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, session, text, by, now, tab, carry],
             )?;
             tx.execute(
                 "UPDATE sessions SET updated = MAX(updated, ?2) WHERE id = ?1",
@@ -1175,7 +1183,7 @@ impl Store {
     pub fn queue_heads(&self) -> Result<Vec<QueuedMessage>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT q.id, q.session, q.text, q.by_user, q.created, q.tab_target FROM chat_queue q
+            "SELECT q.id, q.session, q.text, q.by_user, q.created, q.tab_target, q.carry FROM chat_queue q
              JOIN sessions s ON s.id = q.session
              WHERE s.archived = 0 AND s.deleted IS NULL
                AND q.rowid = (SELECT MIN(rowid) FROM chat_queue WHERE session = q.session)
@@ -1570,6 +1578,18 @@ impl Store {
         conn.execute(
             "INSERT INTO pending (id, kind, run) VALUES (?1, 'action', ?2)",
             params![id, run],
+        )?;
+        Ok(())
+    }
+
+    /// What the task leaves on its Action needed card for the one that
+    /// carries on (agent.rs `Carry`): kept with the card, in the column an
+    /// approval's checkpoint has, and gone with it.
+    pub fn set_action_carry(&self, id: &str, carry: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE pending SET checkpoint = ?2 WHERE id = ?1 AND kind = 'action'",
+            params![id, carry],
         )?;
         Ok(())
     }
@@ -2016,7 +2036,7 @@ fn migrate(conn: &Connection) -> Result<()> {
 }
 
 /// The schema version this agentd migrates to.
-const LATEST_VERSION: i64 = 11;
+const LATEST_VERSION: i64 = 12;
 
 /// Migrates up to `target` (tests build older databases with it).
 fn migrate_to(conn: &Connection, target: i64) -> Result<()> {
@@ -2146,6 +2166,13 @@ fn migrate_to(conn: &Connection, target: i64) -> Result<()> {
         // edit of the history (null: the model doesn't report them).
         conn.execute_batch(
             "BEGIN; ALTER TABLE model_calls ADD COLUMN thinking_dropped INTEGER; PRAGMA user_version = 11; COMMIT;",
+        )?;
+    }
+    if version < 12 && target >= 12 {
+        // A queued "I'm done" keeps what its Action needed card held for the
+        // task that carries on (0.27.0).
+        conn.execute_batch(
+            "BEGIN; ALTER TABLE chat_queue ADD COLUMN carry TEXT; PRAGMA user_version = 12; COMMIT;",
         )?;
     }
     // A queued resume's window came after 0.16.0's first builds made

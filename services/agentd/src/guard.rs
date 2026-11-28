@@ -66,7 +66,15 @@ pub fn label_untrusted(tool: &str, result: String) -> String {
     } else {
         "web page"
     };
-    let body = result.replace("</untrusted", "<\\/untrusted");
+    untrusted(source, &result)
+}
+
+/// `body` wrapped as outside content from `source`: for a tool's result, and
+/// for anything agentd puts in front of the model again that outside content
+/// shaped (its log of a task's earlier calls). A closing tag inside can't
+/// end the wrapper early.
+pub fn untrusted(source: &str, body: &str) -> String {
+    let body = body.replace("</untrusted", "<\\/untrusted");
     format!("<untrusted source=\"{source}\">\n{body}\n</untrusted>")
 }
 

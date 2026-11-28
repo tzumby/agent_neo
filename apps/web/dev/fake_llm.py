@@ -142,7 +142,9 @@ def reply(messages, tools=(), body=None):
         return m.get("role") == "user" and not str(m.get("content", "")).startswith("(agentd)")
     request = next((m for m in reversed(messages) if own(m)), last_user)
     text = request.get("content") if isinstance(request.get("content"), str) else json.dumps(request.get("content"))
-    text = (text or "").lower()
+    # The user's own words: after "I'm done", agentd adds where the task that
+    # asked for them had got to (its plan and calls), which isn't a request.
+    text = (text or "").split("\n\n(agentd)")[0].lower()
     after_tool = messages and messages[-1].get("role") == "tool"
     # agentd asked to plan before the first card: this is the only thing that
     # needs an OK, so the same call again (what a model would do).

@@ -22,6 +22,7 @@ struct SettingsView: View {
     @AppStorage(Appearance.key) private var appearance = Appearance.light
     private let autoApproveDescription = "Eligible shell commands and schedules can run without asking. Browser and app changes, saved keys, direct internet access, and changes to the proxy allowlist still require approval. So do commands flagged for possible data transfer after reading outside content."
     private let pixelInputDescription = "For desktop apps that don't show the agent their buttons and fields, like drawing canvases: it looks at screenshots of the desktop and asks before clicking at points. Web pages never need it."
+    private let effortDescription = "How hard the model works on each step. Lower is faster and costs less; higher is more thorough on hard tasks. It applies to the tasks you start from now on."
     private let pixelInputCost = "It costs more: each screenshot adds about 1,500 tokens to every later step of the task, so tasks that use it can cost several times as much. Only Claude and Kimi-K3 get screenshots."
 
     var body: some View {
@@ -99,6 +100,26 @@ struct SettingsView: View {
                     Text("Agent")
                 } footer: {
                     Text(autoApproveDescription).sectionFooter()
+                }
+                // agentd 0.27.0, for a model that takes an effort.
+                if let automatic = status.settings.effortDefault {
+                    Section {
+                        Picker(
+                            "Effort",
+                            selection: Binding(
+                                get: { status.settings.effort },
+                                set: { effort in
+                                    Task { problem = await store.updateSettings(effort: effort, client: client) }
+                                })
+                        ) {
+                            Text("Automatic (\(automatic))").tag("auto")
+                            Text("Low").tag("low")
+                            Text("Medium").tag("medium")
+                            Text("High").tag("high")
+                        }
+                    } footer: {
+                        Text(effortDescription).sectionFooter()
+                    }
                 }
                 if status.settings.pixelInputAvailable {
                     Section {

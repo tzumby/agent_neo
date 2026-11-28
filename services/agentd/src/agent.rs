@@ -267,6 +267,13 @@ pub struct Settings {
     pub pixel_input: bool,
     /// The desktop has native apps, so Pixel input means something here.
     pub pixel_input_available: bool,
+    /// How hard the model works on each step: `auto` (the model's default
+    /// here, `effort_default`), or `low`, `medium` or `high`. Lower is faster
+    /// and cheaper; higher is more thorough on hard tasks (claude.rs).
+    pub effort: String,
+    /// What `auto` means for the chat model; None when the model takes no
+    /// effort (the apps then don't offer the setting).
+    pub effort_default: Option<&'static str>,
 }
 
 pub enum StartError {
@@ -396,6 +403,12 @@ struct RunState {
     /// a task's calls, since another duration is another cache entry.
     #[serde(default)]
     long_prefix: Option<bool>,
+    /// The effort its model works at (Settings, or the model's default),
+    /// as it was when the task started: a change mid-task is one more thing
+    /// the prompt cache keys the conversation on. None: the model takes no
+    /// effort, or the task was parked before 0.27.0 (`high`, as then).
+    #[serde(default)]
+    effort: Option<String>,
 }
 
 fn main_session() -> String {
@@ -427,9 +440,9 @@ impl ReviewClock {
 }
 
 /// What a task's own requests to Claude carry besides the conversation
-/// (claude.rs reads them and sends neither on): the task's previous response,
-/// for the cache's verdict on this one (telemetry.rs), and how long its
-/// tools and rules are cached.
+/// (claude.rs reads them and sends none on): the task's previous response,
+/// for the cache's verdict on this one (telemetry.rs), how long its tools
+/// and rules are cached, and the effort it works at.
 fn claude_extras(state: &RunState, request: &mut Value) {
     if !state.model.starts_with("claude-") {
         return;
@@ -437,6 +450,9 @@ fn claude_extras(state: &RunState, request: &mut Value) {
     request["claude_previous_message"] = json!(state.sent.response);
     if state.long_prefix == Some(true) {
         request["claude_long_prefix"] = json!(true);
+    }
+    if let Some(effort) = &state.effort {
+        request["claude_effort"] = json!(effort);
     }
 }
 
@@ -976,7 +992,44 @@ impl Agent {
             // Off by default.
             pixel_input: get("pixel_input").as_deref() == Some("true"),
             pixel_input_available: self.desktop.is_some(),
+            effort: self.effort_setting().unwrap_or("auto").to_string(),
+            effort_default: crate::claude::default_effort(&self.chat_model()),
         }
+    }
+
+    /// The effort the user picked in Settings; None: the model's default.
+    fn effort_setting(&self) -> Option<&'static str> {
+        let picked = self.store.setting("effort").ok().flatten()?;
+        crate::claude::EFFORTS
+            .into_iter()
+            .find(|effort| *effort == picked)
+    }
+
+    /// The effort a task on `model` starts with and keeps (`RunState.effort`):
+    /// the user's pick, else the model's default; None for a model that
+    /// takes none.
+    fn task_effort(&self, model: &str) -> Option<String> {
+        let default = crate::claude::default_effort(model)?;
+        Some(self.effort_setting().unwrap_or(default).to_string())
+    }
+
+    /// Sets the effort (`auto`, `low`, `medium` or `high`) for the tasks
+    /// started after: one under way keeps its own, since another effort
+    /// would have the prompt cache write its conversation again. Err says
+    /// what's wrong with the value.
+    pub fn set_effort(&self, effort: &str, by: Option<&str>) -> Result<Result<Settings, String>> {
+        let effort = effort.trim();
+        if effort != "auto" && !crate::claude::EFFORTS.contains(&effort) {
+            return Ok(Err(format!(
+                "effort must be auto, {}",
+                crate::claude::EFFORTS.join(" or ").replacen(" or ", ", ", 1)
+            )));
+        }
+        self.store.set_setting("effort", effort)?;
+        tracing::info!(effort, by = ?by, "effort changed");
+        let settings = self.settings();
+        self.emit("settings", json!(settings));
+        Ok(Ok(settings))
     }
 
     /// Turns Pixel input on or off, for the tasks started after: one under way
@@ -1973,6 +2026,7 @@ impl Agent {
         // Someone at the chat sends the next message within the hour, more
         // often than not; a scheduled run's next is its schedule's.
         let long_prefix = scheduled.is_none();
+        let effort = self.task_effort(&settings.model);
         let state = RunState {
             task: task_id,
             model: settings.model,
@@ -2012,6 +2066,7 @@ impl Agent {
             keys: None,
             vision: None,
             long_prefix: Some(long_prefix),
+            effort,
         };
         if let Some(command) = memory_command {
             match self.apply_memory_command(&state.task, command, by.as_deref()) {
@@ -8526,6 +8581,35 @@ mod plan_tests {
             let sent = crate::claude::request(&asked(&state));
             assert_eq!(sent["system"][0]["cache_control"], json!({"type": "ephemeral"}));
         }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_task_keeps_the_effort_it_started_with() {
+        let (agent, dir) = test_agent();
+        // The model's own default until the user picks one.
+        assert_eq!(agent.task_effort("claude-opus-5-5").as_deref(), Some("medium"));
+        assert_eq!(agent.task_effort("claude-opus-4-6").as_deref(), Some("high"));
+        assert_eq!(agent.task_effort("zai-org/GLM-5.3"), None);
+        assert!(agent.set_effort("low", Some("me")).unwrap().is_ok());
+        assert_eq!(agent.task_effort("claude-opus-5-5").as_deref(), Some("low"));
+        assert_eq!(agent.task_effort("zai-org/GLM-5.3"), None);
+        let problem = agent.set_effort("highest", None).unwrap().unwrap_err();
+        assert_eq!(problem, "effort must be auto, low, medium or high");
+        assert!(events(&agent, "settings").iter().any(|s| s["effort"] == "low"));
+        // A task under way keeps its own, whatever the setting is now.
+        let sent = |state: &RunState| {
+            let mut request = json!({"model": state.model, "messages": [{"role": "user", "content": "hi"}]});
+            claude_extras(state, &mut request);
+            crate::claude::request(&request)["output_config"].clone()
+        };
+        let mut state = a_task(&agent);
+        state.model = "claude-opus-5-5".into();
+        state.effort = Some("medium".into());
+        assert_eq!(sent(&state), json!({"effort": "medium"}));
+        // One parked before 0.27.0 has none on record: high, as it ran then.
+        state.effort = None;
+        assert_eq!(sent(&state), json!({"effort": "high"}));
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -24,6 +24,29 @@ const DECLINED: &str = "The model declined to continue with this request.";
 /// Stands in for content a message must have but doesn't.
 const NOTHING: &str = "…";
 
+/// The effort levels a task's model can be set to (Settings).
+pub const EFFORTS: [&str; 3] = ["low", "medium", "high"];
+
+/// Whether a model's requests name an effort: Claude's Opus models. The
+/// helper (Haiku) runs at its own default.
+pub fn takes_effort(model: &str) -> bool {
+    model.starts_with("claude-opus")
+}
+
+/// The effort a model's tasks run at when the user hasn't picked one, for
+/// the models that take it. Opus 5.5 at `medium`: its own default, where
+/// Anthropic suggests starting agents on it, and about a third cheaper a task
+/// than `high` in their runs for a few points of pass rate on hard coding
+/// work. Opus 4.6 at `high`, its default and what Anthropic suggests for
+/// agentic work on it.
+pub fn default_effort(model: &str) -> Option<&'static str> {
+    match model {
+        "claude-opus-5-5" => Some("medium"),
+        model if takes_effort(model) => Some("high"),
+        _ => None,
+    }
+}
+
 /// Opus 5.5: refusal fallbacks (a policy decline is retried on the model the
 /// API picks, in the same call), and replayed thinking that's dropped rather
 /// than refused when agentd's own edits to the history (trimmed tool output,
@@ -128,10 +151,17 @@ pub fn request(body: &Value) -> Value {
             _ => json!([block(&text, short())]),
         };
     }
-    // Agentic work, at the effort Anthropic suggests for it (Opus 5.5's
-    // default is a level lower).
-    if model.starts_with("claude-opus") {
-        out["output_config"] = json!({"effort": "high"});
+    // How hard the model works on each reply: the task's effort
+    // (`claude_effort`: the user's pick in Settings or the model's default
+    // here, settled when the task starts), `low` for the supervisor's check.
+    // A request that names none is from a task parked before 0.27.0, or
+    // memory tidy-up on an Opus model: `high`, as every request was then.
+    if takes_effort(model) {
+        let effort = body["claude_effort"]
+            .as_str()
+            .filter(|effort| EFFORTS.contains(effort))
+            .unwrap_or("high");
+        out["output_config"] = json!({"effort": effort});
     }
     let tools: Vec<Value> = body["tools"]
         .as_array()
@@ -478,6 +508,7 @@ mod tests {
         );
         assert_eq!(out["max_tokens"], 16_000);
         assert_eq!(out["thinking"], json!({"type": "adaptive"}));
+        // It names no effort (a task from before 0.27.0): high, as then.
         assert_eq!(out["output_config"]["effort"], "high");
         assert_eq!(out["cache_control"], json!({"type": "ephemeral"}));
         assert_eq!(out["tool_choice"], json!({"type": "auto"}));
@@ -527,6 +558,35 @@ mod tests {
         let helper = request(&json!({"model": HELPER, "messages": [{"role": "user", "content": "hi"}]}));
         assert!(helper.get("output_config").is_none() && helper.get("fallbacks").is_none());
         assert!(helper.get("tools").is_none() && helper.get("system").is_none());
+    }
+
+    #[test]
+    fn an_opus_request_runs_at_its_tasks_effort() {
+        let asked = |model: &str, effort: Value| {
+            let mut body = json!({"model": model, "messages": [{"role": "user", "content": "hi"}]});
+            if !effort.is_null() {
+                body["claude_effort"] = effort;
+            }
+            request(&body)
+        };
+        for effort in EFFORTS {
+            let out = asked("claude-opus-5-5", json!(effort));
+            assert_eq!(out["output_config"], json!({"effort": effort}));
+            assert!(out.get("claude_effort").is_none());
+        }
+        // Not one of the three: as if it named none.
+        assert_eq!(
+            asked("claude-opus-5-5", json!("max"))["output_config"]["effort"],
+            "high"
+        );
+        // The helper names none whatever it's asked.
+        assert!(asked(HELPER, json!("low")).get("output_config").is_none());
+        // What a task runs at when the user hasn't picked.
+        assert_eq!(default_effort("claude-opus-5-5"), Some("medium"));
+        assert_eq!(default_effort("claude-opus-4-6"), Some("high"));
+        assert_eq!(default_effort(HELPER), None);
+        assert_eq!(default_effort("zai-org/GLM-5.3"), None);
+        assert!(MODELS.iter().all(|model| default_effort(model).is_some()));
     }
 
     #[test]

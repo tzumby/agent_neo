@@ -1332,6 +1332,8 @@ struct SettingsUpdate {
     #[serde(default, deserialize_with = "double_option")]
     monthly_budget_usd: Option<Option<f64>>,
     pixel_input: Option<bool>,
+    /// `auto`, `low`, `medium` or `high` (agentd 0.27.0).
+    effort: Option<String>,
 }
 
 async fn put_settings(State(agent): App, headers: HeaderMap, Json(body): Json<SettingsUpdate>) -> Response {
@@ -1358,6 +1360,17 @@ async fn put_settings(State(agent): App, headers: HeaderMap, Json(body): Json<Se
     {
         return error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string());
     }
+    // An older app sends back the whole settings object it was given: the
+    // effort it holds is the one already set.
+    if let Some(effort) = body.effort.as_deref().map(str::trim)
+        && effort != agent.settings().effort
+    {
+        match agent.set_effort(effort, caller(&headers).as_deref()) {
+            Ok(Err(problem)) => return error(StatusCode::BAD_REQUEST, &problem),
+            Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+            Ok(Ok(_)) => {}
+        }
+    }
     let has_memory = body.memory_consolidation.is_some()
         || body.memory_consolidation_model.is_some()
         || body.memory_consolidation_daily_cap_usd.is_some();
@@ -1383,6 +1396,7 @@ async fn put_settings(State(agent): App, headers: HeaderMap, Json(body): Json<Se
     if !has_memory
         && body.monthly_budget_usd.is_none()
         && body.pixel_input.is_none()
+        && body.effort.is_none()
         && body.auto_approve == Some(true)
     {
         return error(
@@ -1482,6 +1496,30 @@ mod tests {
             StatusCode::OK
         );
         assert!(!agent.settings().pixel_input);
+        // Effort: the model's default until the user picks one. This model
+        // takes none, which the apps read as nothing to offer.
+        assert_eq!(
+            (settings.effort.as_str(), settings.effort_default),
+            ("auto", None)
+        );
+        agent.store.set_setting("model", "claude-opus-5-5").unwrap();
+        assert_eq!(agent.settings().effort_default, Some("medium"));
+        assert_eq!(update(json!({"effort": "low"})).await.status(), StatusCode::OK);
+        assert_eq!(agent.settings().effort, "low");
+        assert_eq!(
+            update(json!({"effort": "max"})).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        // An older app's whole settings object, with the effort it was given.
+        assert_eq!(
+            update(json!({"allow_actions": true, "effort": "low"}))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(agent.settings().effort, "low");
+        assert_eq!(update(json!({"effort": "auto"})).await.status(), StatusCode::OK);
+        assert_eq!(agent.settings().effort, "auto");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

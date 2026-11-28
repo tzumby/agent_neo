@@ -64,6 +64,17 @@ import Testing
     #expect(sent.autoApproveVersion == "v1")
 }
 
+@Test func effortIsAutomaticWithoutIt() throws {
+    // An older desktop, or a model that takes no effort: nothing to show.
+    let old = try JSONDecoder().decode(AgentSettings.self, from: Data(#"{"model":"m","allow_actions":true}"#.utf8))
+    #expect(old.effort == "auto" && old.effortDefault == nil)
+    let none = #"{"model":"zai-org/GLM-5.3","allow_actions":true,"effort":"auto","effort_default":null}"#
+    #expect(try JSONDecoder().decode(AgentSettings.self, from: Data(none.utf8)).effortDefault == nil)
+    let json = #"{"model":"claude-opus-5-5","allow_actions":true,"effort":"low","effort_default":"medium"}"#
+    let settings = try JSONDecoder().decode(AgentSettings.self, from: Data(json.utf8))
+    #expect(settings.effort == "low" && settings.effortDefault == "medium")
+}
+
 @Test func pixelInputIsOffWithoutIt() throws {
     // An older desktop: no Pixel input, so no toggle.
     let old = try JSONDecoder().decode(AgentSettings.self, from: Data(#"{"model":"m","allow_actions":true}"#.utf8))

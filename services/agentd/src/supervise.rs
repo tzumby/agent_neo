@@ -156,16 +156,22 @@ fn one_line(text: &str, chars: usize) -> String {
     }
 }
 
-/// The supervisor's request: no tools, just its verdict.
+/// The supervisor's request: no tools, just its verdict. On Claude at low
+/// effort (claude.rs): it reads a page of notes and picks one of three words,
+/// which doesn't need the thinking a task's own turns get.
 pub fn request(model: &str, digest: &str) -> Value {
-    json!({
+    let mut request = json!({
         "model": model,
         "messages": [
             {"role": "system", "content": SYSTEM},
             {"role": "user", "content": digest},
         ],
         "max_tokens": MAX_TOKENS,
-    })
+    });
+    if model.starts_with("claude-") {
+        request["claude_effort"] = json!("low");
+    }
+    request
 }
 
 /// The verdict in the supervisor's reply, or None if there isn't a usable one.
@@ -210,6 +216,18 @@ mod tests {
         assert!(parse(&reply("Looks fine to me.")).is_none());
         assert!(parse(&reply("{\"verdict\": \"maybe\"}")).is_none());
         assert!(parse(&json!({"choices": [{"message": {"content": null}}]})).is_none());
+    }
+
+    #[test]
+    fn a_check_on_claude_runs_at_low_effort() {
+        let check = request("claude-opus-5-5", "The user's request: x");
+        assert_eq!(check["claude_effort"], "low");
+        assert_eq!(
+            crate::claude::request(&check)["output_config"],
+            json!({"effort": "low"})
+        );
+        // Another provider's model is sent nothing of Claude's.
+        assert!(request("zai-org/GLM-5.3", "x").get("claude_effort").is_none());
     }
 
     #[test]

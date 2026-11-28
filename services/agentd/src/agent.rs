@@ -533,6 +533,14 @@ fn claude_extras(state: &RunState, request: &mut Value) {
     }
 }
 
+/// Whether a request was turned down for asking that its tools and rules be
+/// cached for an hour: a 400 that names `cache_control`, to a request that
+/// asked.
+fn refuses_long_prefix(request: &Value, err: &anyhow::Error) -> bool {
+    let said = format!("{err:#}");
+    request["claude_long_prefix"] == true && said.contains("API error 400") && said.contains("cache_control")
+}
+
 /// A model turn's output limit: more room for each retry of an empty reply,
 /// which was most likely cut off while the model was thinking.
 fn turn_max_tokens(empty_retries: u8) -> u32 {
@@ -2923,6 +2931,26 @@ impl Agent {
                 _ = stop.wait_for(|stopped| *stopped) => {
                     break 'task Outcome::Finished("Stopped.".into(), "cancelled");
                 }
+            };
+            // An endpoint that won't keep a cache entry for an hour (a proxy in
+            // front of the API, say): the usual 5 minutes for the rest of the
+            // task, rather than a task that fails on its first turn.
+            let reply = match reply {
+                Err(err) if refuses_long_prefix(&request, &err) => {
+                    tracing::warn!(task = %task_id, step, err = %format!("{err:#}"),
+                        "the hour-long cache entry was refused: 5 minutes for this task");
+                    state.long_prefix = Some(false);
+                    if let Some(fields) = request.as_object_mut() {
+                        fields.remove("claude_long_prefix");
+                    }
+                    tokio::select! {
+                        reply = self.llm.chat(&request) => reply,
+                        _ = stop.wait_for(|stopped| *stopped) => {
+                            break 'task Outcome::Finished("Stopped.".into(), "cancelled");
+                        }
+                    }
+                }
+                reply => reply,
             };
             // More room than the model or the account allows: the usual limit, then.
             let reply = match reply {
@@ -7199,6 +7227,13 @@ mod background_tests {
     async fn claude_api(
         reply: impl Fn(usize, &Value) -> Value + Send + Sync + 'static,
     ) -> (String, Arc<std::sync::Mutex<Vec<(axum::http::HeaderMap, Value)>>>) {
+        claude_api_answering(move |n, body| (axum::http::StatusCode::OK, reply(n, body))).await
+    }
+
+    /// `claude_api`, for a stand-in that also turns requests down.
+    async fn claude_api_answering(
+        reply: impl Fn(usize, &Value) -> (axum::http::StatusCode, Value) + Send + Sync + 'static,
+    ) -> (String, Arc<std::sync::Mutex<Vec<(axum::http::HeaderMap, Value)>>>) {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = seen.clone();
         let reply = Arc::new(reply);
@@ -7210,9 +7245,9 @@ mod background_tests {
                         let (reply, log) = (reply.clone(), log.clone());
                         async move {
                             let n = log.lock().unwrap().len();
-                            let answer = reply(n, &body);
+                            let (status, answer) = reply(n, &body);
                             log.lock().unwrap().push((headers, body));
-                            axum::Json(answer)
+                            (status, axum::Json(answer))
                         }
                     },
                 ),
@@ -7239,6 +7274,54 @@ mod background_tests {
         let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (url, seen)
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_that_wont_cache_for_an_hour_gets_the_usual_five_minutes() {
+        use axum::http::StatusCode;
+        let (url, seen) = claude_api_answering(|_, body| {
+            if body["system"][0]["cache_control"].get("ttl").is_some() {
+                let error = json!({"type": "error", "error": {"type": "invalid_request_error",
+                    "message": "system.0.cache_control.ttl: Extra inputs are not permitted"}});
+                return (StatusCode::BAD_REQUEST, error);
+            }
+            let answer = json!({
+                "id": "msg_1", "model": "claude-opus-5-5", "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "Hello."}],
+                "usage": {"input_tokens": 2, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 0, "output_tokens": 5},
+            });
+            (StatusCode::OK, answer)
+        })
+        .await;
+        let (agent, dir) = test_agent();
+        let mut cfg = agent.cfg.clone();
+        drop(agent);
+        cfg.provider = llm::Provider::Anthropic;
+        cfg.keys = vec![(llm::Provider::Anthropic, "test-key-not-used".to_string().into())];
+        cfg.llm_url = url;
+        cfg.model = "claude-opus-5-5".into();
+        let agent = Arc::new(Agent::new(cfg).unwrap());
+        agent.post(MAIN, "hi".into(), None).unwrap();
+        until("it answers", || !events(&agent, "task.finished").is_empty()).await;
+        assert_eq!(events(&agent, "task.finished")[0]["status"], "done");
+        assert_eq!(events(&agent, "message").last().unwrap()["text"], "Hello.");
+        // Asked for an hour, turned down, asked again as before 0.27.0; and
+        // the rest is as the task set out: its effort, and no tools changed.
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let cache = |n: usize| seen[n].1["system"][0]["cache_control"].clone();
+        assert_eq!(cache(0), json!({"type": "ephemeral", "ttl": "1h"}));
+        assert_eq!(cache(1), json!({"type": "ephemeral"}));
+        assert_eq!(seen[1].1["output_config"], json!({"effort": "medium"}));
+        assert_eq!(seen[1].1["tools"], seen[0].1["tools"]);
+        assert_eq!(seen[1].1["messages"], seen[0].1["messages"]);
+        // Another 400 is the task's error, as it was.
+        let other = anyhow!("Anthropic API error 400: messages.0: bad");
+        assert!(!refuses_long_prefix(&json!({"claude_long_prefix": true}), &other));
+        let named = anyhow!("Anthropic API error 400: system.0.cache_control.ttl: no");
+        assert!(refuses_long_prefix(&json!({"claude_long_prefix": true}), &named));
+        assert!(!refuses_long_prefix(&json!({}), &named));
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]

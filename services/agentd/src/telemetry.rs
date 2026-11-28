@@ -174,6 +174,22 @@ pub fn cache_miss(diagnostics: &Value) -> Option<(String, Option<i64>)> {
     Some((kind.to_string(), reason["cache_missed_input_tokens"].as_i64()))
 }
 
+/// How many of its own thinking blocks the model lost on this request
+/// because agentd changed what came before them (Claude's
+/// `input_transformations`, which Opus 5.5's requests ask for): each is
+/// reasoning it can no longer read, and the prompt cache is written again
+/// from the first one. A block another model wrote (after a fallback) isn't
+/// agentd's doing and isn't counted. None when the response has no such list.
+pub fn thinking_dropped(transformations: &Value) -> Option<usize> {
+    let entries = transformations.as_array()?;
+    Some(
+        entries
+            .iter()
+            .filter(|entry| entry["reason"] == "prefix_binding_mismatch")
+            .count(),
+    )
+}
+
 /// One model call, for its `model_calls` row.
 pub struct ModelCall<'a> {
     pub run: &'a str,
@@ -195,6 +211,8 @@ pub struct ModelCall<'a> {
     /// Old tool results cut just before it (guard::enforce_budget).
     pub cut: usize,
     pub cache_miss: Option<(String, Option<i64>)>,
+    /// Thinking blocks the API dropped after an edit to the history.
+    pub thinking_dropped: Option<usize>,
 }
 
 impl ModelCall<'_> {
@@ -295,5 +313,19 @@ mod tests {
             Some(("inconclusive".into(), None))
         );
         assert_eq!(cache_miss(&Value::Null), None);
+    }
+
+    #[test]
+    fn dropped_thinking_counts_only_what_agentds_edits_cost() {
+        let list = json!([
+            {"type": "thinking_dropped", "path": "messages.1.content.0", "reason": "prefix_binding_mismatch"},
+            {"type": "thinking_mismatch_allowed", "path": "messages.3.content.0", "reason": "prefix_binding_mismatch"},
+            // After a fallback: another model's block, which this one can't read.
+            {"type": "thinking_dropped", "path": "messages.5.content.0", "reason": "model_binding_mismatch"},
+        ]);
+        assert_eq!(thinking_dropped(&list), Some(2));
+        assert_eq!(thinking_dropped(&json!([])), Some(0));
+        // A model that doesn't report them.
+        assert_eq!(thinking_dropped(&Value::Null), None);
     }
 }

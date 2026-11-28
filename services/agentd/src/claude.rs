@@ -204,6 +204,9 @@ pub fn reply(response: &Value) -> Value {
     json!({
         "id": response["id"],
         "diagnostics": response["diagnostics"],
+        // Opus 5.5: the thinking blocks the API dropped because agentd
+        // changed what came before them (telemetry.rs).
+        "input_transformations": response["input_transformations"],
         "model": response["model"],
         "choices": [{"message": message, "finish_reason": finish}],
         "usage": {

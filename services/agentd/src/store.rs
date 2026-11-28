@@ -552,9 +552,9 @@ impl Store {
             "INSERT INTO model_calls (run, kind, step, plan_step, model, ms, prompt_tokens, cache_read,
                cache_write, output_tokens, cost, finish, calls, tools, messages, kept, previous, cut,
                system_chars, tools_chars, tool_result_chars, assistant_chars, user_chars, images,
-               cache_miss, cache_missed_tokens)
+               cache_miss, cache_missed_tokens, thinking_dropped)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-               ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+               ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
             params![
                 call.run,
                 call.kind,
@@ -582,6 +582,7 @@ impl Store {
                 parts.images as i64,
                 call.cache_miss.as_ref().map(|(kind, _)| kind.as_str()),
                 call.cache_miss.as_ref().and_then(|(_, tokens)| *tokens),
+                call.thinking_dropped.map(|n| n as i64),
             ],
         )?;
         Ok(())
@@ -2015,7 +2016,7 @@ fn migrate(conn: &Connection) -> Result<()> {
 }
 
 /// The schema version this agentd migrates to.
-const LATEST_VERSION: i64 = 10;
+const LATEST_VERSION: i64 = 11;
 
 /// Migrates up to `target` (tests build older databases with it).
 fn migrate_to(conn: &Connection, target: i64) -> Result<()> {
@@ -2139,6 +2140,13 @@ fn migrate_to(conn: &Connection, target: i64) -> Result<()> {
             "BEGIN; {} PRAGMA user_version = 10; COMMIT;",
             migration_10()
         ))?;
+    }
+    if version < 11 && target >= 11 {
+        // Telemetry (0.27.0): the thinking blocks a model call lost to an
+        // edit of the history (null: the model doesn't report them).
+        conn.execute_batch(
+            "BEGIN; ALTER TABLE model_calls ADD COLUMN thinking_dropped INTEGER; PRAGMA user_version = 11; COMMIT;",
+        )?;
     }
     // A queued resume's window came after 0.16.0's first builds made
     // `chat_queue`: their databases get it too.

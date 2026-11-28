@@ -2222,6 +2222,7 @@ impl Agent {
             kept,
             cut,
             cache_miss: telemetry::cache_miss(&reply["diagnostics"]),
+            thinking_dropped: telemetry::thinking_dropped(&reply["input_transformations"]),
         };
         tracing::info!(
             task = %state.task, step = state.step, kind, ms,
@@ -2231,6 +2232,7 @@ impl Agent {
             output = call.tokens("completion_tokens"),
             kept = kept.map(|(kept, _)| kept as i64).unwrap_or(-1),
             cache_miss = call.cache_miss.as_ref().map_or("", |(kind, _)| kind.as_str()),
+            thinking_dropped = call.thinking_dropped.map_or(-1, |n| n as i64),
             "model call"
         );
         if let Err(err) = self.store.record_model_call(&call) {

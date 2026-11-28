@@ -100,15 +100,32 @@ pub fn request(body: &Value) -> Value {
     // guard.rs), the turn's breakpoint finds no entry to read within its
     // 20-block lookback, and without these the whole prompt would be written
     // again. Two of them: the tools and the rules every task shares, which
-    // the next task reads (if it starts within the cache's 5 minutes), then
-    // this task's time and memories.
+    // the next task reads, then this task's time and memories.
+    //
+    // The first is kept an hour for a chat task (`claude_long_prefix`), not
+    // the usual 5 minutes: someone at the chat sends a message every few
+    // minutes, and each task would otherwise write the tools and rules again
+    // (about two thirds of its first prompt) at 1.25 times the input price.
+    // An hour's entry costs 2 times to write and a twentieth to a tenth to
+    // read, and each read keeps it for another hour. The longer entry has to
+    // come first, which it does.
     if !system.is_empty() {
         let text = system.join("\n\n");
-        let block =
-            |text: &str| json!({"type": "text", "text": text, "cache_control": {"type": "ephemeral"}});
+        let block = |text: &str, cache: Value| json!({"type": "text", "text": text, "cache_control": cache});
+        let short = || json!({"type": "ephemeral"});
+        let shared = if body["claude_long_prefix"] == true {
+            json!({"type": "ephemeral", "ttl": "1h"})
+        } else {
+            short()
+        };
         out["system"] = match text.find(crate::tools::TASK_PART) {
-            Some(at) if at > 0 => json!([block(&text[..at]), block(text[at..].trim_start())]),
-            _ => json!([block(&text)]),
+            Some(at) if at > 0 => {
+                json!([
+                    block(&text[..at], shared),
+                    block(text[at..].trim_start(), short())
+                ])
+            }
+            _ => json!([block(&text, short())]),
         };
     }
     // Agentic work, at the effort Anthropic suggests for it (Opus 5.5's
@@ -201,6 +218,10 @@ pub fn reply(response: &Value) -> Value {
     let count = |key: &str| usage[key].as_u64().unwrap_or(0);
     let read = count("cache_read_input_tokens");
     let written = count("cache_creation_input_tokens");
+    // The part of it written for an hour, which costs more (llm.rs `prices`).
+    let written_1h = usage["cache_creation"]["ephemeral_1h_input_tokens"]
+        .as_u64()
+        .unwrap_or(0);
     json!({
         "id": response["id"],
         "diagnostics": response["diagnostics"],
@@ -212,7 +233,9 @@ pub fn reply(response: &Value) -> Value {
         "usage": {
             "prompt_tokens": count("input_tokens") + read + written,
             "completion_tokens": count("output_tokens"),
-            "prompt_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
+            "prompt_tokens_details": {
+                "cached_tokens": read, "cache_write_tokens": written, "cache_write_1h_tokens": written_1h,
+            },
         },
     })
 }
@@ -398,6 +421,30 @@ mod tests {
         );
         // With the turn's own, three breakpoints of the four allowed.
         assert_eq!(out["cache_control"], cached);
+        // A chat task's tools and rules are kept an hour, for its next task:
+        // the longer entry first, the rest as before.
+        let chat = request(
+            &json!({"model": "claude-opus-5-5", "claude_long_prefix": true, "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": "hi"},
+            ]}),
+        );
+        assert_eq!(
+            chat["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(chat["system"][0]["text"], out["system"][0]["text"]);
+        assert_eq!(chat["system"][1], out["system"][1]);
+        assert_eq!(chat["cache_control"], cached);
+        assert!(chat.get("claude_long_prefix").is_none());
+        // A prompt with no part of its own (the supervisor's): 5 minutes.
+        let whole = request(
+            &json!({"model": "claude-opus-5-5", "claude_long_prefix": true, "messages": [
+                {"role": "system", "content": "You check on an agent."},
+                {"role": "user", "content": "hi"},
+            ]}),
+        );
+        assert_eq!(whole["system"][0]["cache_control"], cached);
     }
 
     #[test]
@@ -517,7 +564,8 @@ mod tests {
                 {"type": "text", "text": "Reading it now."},
                 {"type": "tool_use", "id": "toolu_01", "name": "read_text", "input": {"max_chars": 500}},
             ],
-            "usage": {"input_tokens": 10, "cache_creation_input_tokens": 1000, "cache_read_input_tokens": 9000, "output_tokens": 50},
+            "usage": {"input_tokens": 10, "cache_creation_input_tokens": 1000, "cache_read_input_tokens": 9000, "output_tokens": 50,
+                      "cache_creation": {"ephemeral_5m_input_tokens": 300, "ephemeral_1h_input_tokens": 700}},
         });
         let out = reply(&response);
         let message = &out["choices"][0]["message"];
@@ -531,6 +579,10 @@ mod tests {
         assert_eq!(out["usage"]["prompt_tokens"], 10_010);
         assert_eq!(out["usage"]["prompt_tokens_details"]["cached_tokens"], 9000);
         assert_eq!(out["usage"]["prompt_tokens_details"]["cache_write_tokens"], 1000);
+        assert_eq!(
+            out["usage"]["prompt_tokens_details"]["cache_write_1h_tokens"],
+            700
+        );
         assert_eq!(out["usage"]["completion_tokens"], 50);
         // Next turn: the thinking block and its signature, unchanged.
         let next = request(&json!({"model": "claude-opus-4-6", "messages": [

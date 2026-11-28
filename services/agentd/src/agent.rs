@@ -390,6 +390,12 @@ struct RunState {
     /// changes the tools, so it applies to the tasks started after.
     #[serde(default)]
     vision: Option<bool>,
+    /// Whether the tools and the rules every task shares are kept in the
+    /// prompt cache for an hour (a chat task) or the usual 5 minutes (a
+    /// scheduled run, and a task parked before 0.27.0): the same for all of
+    /// a task's calls, since another duration is another cache entry.
+    #[serde(default)]
+    long_prefix: Option<bool>,
 }
 
 fn main_session() -> String {
@@ -417,6 +423,20 @@ impl ReviewClock {
         self.at_secs = secs;
         self.at_message = messages;
         self.failures = 0;
+    }
+}
+
+/// What a task's own requests to Claude carry besides the conversation
+/// (claude.rs reads them and sends neither on): the task's previous response,
+/// for the cache's verdict on this one (telemetry.rs), and how long its
+/// tools and rules are cached.
+fn claude_extras(state: &RunState, request: &mut Value) {
+    if !state.model.starts_with("claude-") {
+        return;
+    }
+    request["claude_previous_message"] = json!(state.sent.response);
+    if state.long_prefix == Some(true) {
+        request["claude_long_prefix"] = json!(true);
     }
 }
 
@@ -1950,6 +1970,9 @@ impl Agent {
             None
         };
         let messages_len = messages.len();
+        // Someone at the chat sends the next message within the hour, more
+        // often than not; a scheduled run's next is its schedule's.
+        let long_prefix = scheduled.is_none();
         let state = RunState {
             task: task_id,
             model: settings.model,
@@ -1988,6 +2011,7 @@ impl Agent {
             recalled: None,
             keys: None,
             vision: None,
+            long_prefix: Some(long_prefix),
         };
         if let Some(command) = memory_command {
             match self.apply_memory_command(&state.task, command, by.as_deref()) {
@@ -2725,9 +2749,7 @@ impl Agent {
             let kept = state
                 .sent
                 .track(request["messages"].as_array().map_or(&[], Vec::as_slice));
-            if state.model.starts_with("claude-") {
-                request["claude_previous_message"] = json!(state.sent.response);
-            }
+            claude_extras(state, &mut request);
             let started = Instant::now();
             // A stop interrupts the model call rather than waiting for its answer.
             let reply = tokio::select! {
@@ -3126,9 +3148,7 @@ impl Agent {
         let kept = state
             .sent
             .track(request["messages"].as_array().map_or(&[], Vec::as_slice));
-        if state.model.starts_with("claude-") {
-            request["claude_previous_message"] = json!(state.sent.response);
-        }
+        claude_extras(state, &mut request);
         let mut answer = None;
         for tool_choice in ["auto", "none"] {
             request["tool_choice"] = json!(tool_choice);
@@ -7153,6 +7173,8 @@ mod background_tests {
             (done["cost"].as_f64().unwrap() - 0.015_281_25).abs() < 1e-9,
             "{done}"
         );
+        // A scheduled run's tools and rules are cached the usual 5 minutes.
+        assert_eq!(body["system"][0]["cache_control"], json!({"type": "ephemeral"}));
         // Each turn asks why the cache missed, against the turn before.
         assert_eq!(turns[0].1["diagnostics"], json!({"previous_message_id": null}));
         assert_eq!(turns[1].1["diagnostics"], json!({"previous_message_id": "msg_1"}));
@@ -8470,6 +8492,40 @@ mod plan_tests {
         assert!(agent.keys_prompt().contains("NPM_TOKEN"));
         let later = memory::recall(&agent.store, "write the list", None).unwrap();
         assert!(later.hints.contains("Friday"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_chat_task_on_claude_keeps_its_tools_and_rules_cached_for_an_hour() {
+        let (agent, dir) = test_agent();
+        let mut state = a_task(&agent);
+        let asked = |state: &RunState| {
+            let mut request = json!({"model": state.model, "messages": [
+                {"role": "system", "content": format!("Rules.{}Monday 09:00 for the user.", tools::TASK_PART)},
+                {"role": "user", "content": "hi"},
+            ]});
+            claude_extras(state, &mut request);
+            request
+        };
+        // Another provider's model: nothing of Claude's.
+        state.long_prefix = Some(true);
+        assert!(asked(&state).get("claude_long_prefix").is_none());
+        state.model = "claude-opus-5-5".into();
+        state.sent.response = Some("msg_1".into());
+        let chat = asked(&state);
+        assert_eq!(chat["claude_previous_message"], "msg_1");
+        let sent = crate::claude::request(&chat);
+        assert_eq!(
+            sent["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(sent["system"][1]["cache_control"], json!({"type": "ephemeral"}));
+        // A scheduled run, and a task parked before 0.27.0: 5 minutes.
+        for short in [Some(false), None] {
+            state.long_prefix = short;
+            let sent = crate::claude::request(&asked(&state));
+            assert_eq!(sent["system"][0]["cache_control"], json!({"type": "ephemeral"}));
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -143,9 +143,10 @@ app.slack.com){plan_needs}. The user approves the plan once, and may change it, 
 action; for the rest of the task, what it names goes ahead without asking. Name only what the task needs. Follow \
 the plan as approved: the result has the user's version if they changed it. Anything it doesn't name still \
 asks, and so do direct internet and new sites for the shell. If it's denied, don't start on it.
-{memory_rule}- When done, reply with the answer only, without a tool call. Be concise and never repeat passwords, \
+{checkpoint_rule}{memory_rule}- When done, reply with the answer only, without a tool call. Be concise and never repeat passwords, \
     security phrases, one-time codes, booking codes or full account numbers.",
         and_shell = if shell { ", and a bash shell" } else { "" },
+        checkpoint_rule = if desktop.checkpoints { CHECKPOINT_RULE } else { "" },
         memory_rule = if memory_v2 { "" } else { MEMORY_V1_RULE },
         apps_rule = desktop_rules,
         plan_needs = plan_needs(shell, &desktop),
@@ -173,14 +174,19 @@ asks, and so do direct internet and new sites for the shell. If it's denied, don
 /// reads it from the cache rather than writing it again.
 pub const TASK_PART: &str = "\n\nIt's now ";
 
-/// The desktop's own apps, as the deployment has them: the app_* tools
-/// (native apps through the broker) and install_app (snaps, on a card).
+/// What a task's tools and rules have beyond the base set. The desktop's own
+/// apps, as the deployment has them: the app_* tools (native apps through
+/// the broker) and install_app (snaps, on a card). And what Settings turned
+/// on when the task started.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Desktop {
     pub apps: bool,
     pub installs: bool,
     /// The model sees images: screenshots come to it, and app_gui and app_zoom exist.
     pub vision: bool,
+    /// Checkpoints on long tasks (checkpoint.rs): save_progress, look_back
+    /// and their rule.
+    pub checkpoints: bool,
 }
 
 /// What else a plan's steps can name, beyond a site: what this desktop has.
@@ -200,6 +206,14 @@ fn plan_needs(shell: bool, desktop: &Desktop) -> String {
     }
     needs
 }
+
+/// Checkpoints (checkpoint.rs), when Settings has them on for the task.
+const CHECKPOINT_RULE: &str = "- Long tasks: each step re-reads the whole conversation, so agentd shortens a long \
+one at checkpoints. When it asks, call save_progress with your notes: what later steps or your final answer need \
+from the work so far (names, values, links, file paths, what you tried and how it went). The pages, output and \
+replies from before your notes are then removed and the notes take their place: what isn't in your notes or in a \
+file is out of view, and look_back searches it. There's no need for save_progress before agentd asks.
+";
 
 /// Desktop apps the agent may ask to install (docs/desktop-apps.md §10).
 const INSTALLS_RULE: &str = "- Desktop apps (programs with windows, like Slack, Zoom or Spotify): install them with \
@@ -539,6 +553,31 @@ pub fn schemas(shell: bool, skills: bool, memory_v2: bool, scheduled: bool, desk
             &["name"],
         ));
     }
+    if desktop.checkpoints {
+        tools.push(tool(
+            "save_progress",
+            "Keep notes for the rest of this task, when agentd asks for them: what later steps or your final \
+             answer need from the work so far. agentd then removes the earlier pages, output and replies from the \
+             conversation and shows these notes in their place.",
+            json!({"notes": {
+                "type": "string",
+                "description": "What's done and its results (names, values, links, file paths), what you learned, \
+                    what's next: enough to carry on from these notes alone (at most 8000 characters; they add to \
+                    your earlier notes)",
+            }}),
+            &["notes"],
+        ));
+        tools.push(tool(
+            "look_back",
+            "Search what a checkpoint removed from this conversation: pages, command output and your earlier \
+             replies. Returns the parts that match.",
+            json!({"query": {
+                "type": "string",
+                "description": "a few words to look for: a file name, part of an error, a URL",
+            }}),
+            &["query"],
+        ));
+    }
     Value::Array(tools)
 }
 
@@ -767,6 +806,7 @@ mod tests {
                 apps: true,
                 installs: false,
                 vision: false,
+                checkpoints: false,
             },
         ));
         for tool in ["app_windows", "app_observe", "app_find", "app_act"] {
@@ -787,6 +827,7 @@ mod tests {
                 apps: true,
                 installs: false,
                 vision: false,
+                checkpoints: false,
             },
         );
         assert!(prompt.contains("app_act does things in a window"));
@@ -795,6 +836,7 @@ mod tests {
             apps: true,
             installs: false,
             vision: true,
+            checkpoints: false,
         };
         let seeing = names(&schemas(true, true, true, false, vision));
         assert!(
@@ -809,6 +851,7 @@ mod tests {
             apps: false,
             installs: true,
             vision: false,
+            checkpoints: false,
         };
         assert!(names(&schemas(true, true, true, false, installs)).contains(&"install_app".to_string()));
         assert!(
@@ -830,11 +873,37 @@ mod tests {
     }
 
     #[test]
+    fn checkpoints_come_with_their_tools_and_rule_only_when_on() {
+        let off = Desktop::default();
+        let on = Desktop {
+            checkpoints: true,
+            ..Desktop::default()
+        };
+        let without = names(&schemas(true, true, true, false, off));
+        assert!(
+            !without.contains(&"save_progress".to_string()) && !without.contains(&"look_back".to_string())
+        );
+        let with = names(&schemas(true, true, true, false, on));
+        // Added at the end: every other tool is where it was.
+        assert_eq!(with[..without.len()], without[..]);
+        assert_eq!(with[without.len()..], ["save_progress", "look_back"]);
+        let plain = system_prompt(true, "now", "", "", "", true, off);
+        assert!(!plain.contains("save_progress") && !plain.contains("checkpoint"));
+        let ruled = system_prompt(true, "now", "", "", "", true, on);
+        assert!(ruled.contains("- Long tasks: each step re-reads the whole conversation"));
+        assert!(ruled.contains("before agentd asks.\n- When done, reply with the answer only"));
+        // The rule is the only difference, and it sits in the part every task shares.
+        assert_eq!(ruled.len() - plain.len(), CHECKPOINT_RULE.len());
+        assert!(ruled.find("Long tasks").unwrap() < ruled.find(TASK_PART).unwrap());
+    }
+
+    #[test]
     fn a_plans_steps_can_name_only_what_this_desktop_has() {
         let all = Desktop {
             apps: true,
             installs: true,
             vision: false,
+            checkpoints: false,
         };
         let step = |shell: bool, desktop: Desktop| {
             let tools = schemas(shell, false, true, false, desktop);

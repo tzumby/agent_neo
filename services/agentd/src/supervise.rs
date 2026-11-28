@@ -33,7 +33,7 @@ Reply with only a JSON object:
 \"advice\": \"one or two sentences for the agent (nudge or stuck), else empty\"}";
 
 /// The calls the digest shows, at most, and how much of each.
-const MAX_CALLS: usize = 40;
+pub(crate) const MAX_CALLS: usize = 40;
 const ARGS_CHARS: usize = 200;
 const RESULT_CHARS: usize = 300;
 const TEXT_CHARS: usize = 300;
@@ -72,6 +72,9 @@ pub struct Digest<'a> {
     pub steps: u32,
     pub minutes: u64,
     pub steps_since: u32,
+    /// What it did since the last check that's no longer in the conversation
+    /// (a checkpoint removed it): `activity`'s lines, oldest first.
+    pub carried: &'a [String],
     /// The conversation since the last check (assistant turns and tool results).
     pub since: &'a [Value],
     /// The last check's verdict and advice, if it wasn't "progressing".
@@ -97,7 +100,8 @@ impl Digest<'_> {
         if let Some(previous) = self.previous {
             out.push_str(&format!("\nThe last check said: {previous}\n"));
         }
-        let lines = activity(self.since);
+        let mut lines = self.carried.to_vec();
+        lines.extend(activity(self.since));
         let skipped = lines.len().saturating_sub(MAX_CALLS);
         out.push_str("\nWhat it did since the last check");
         if skipped > 0 {
@@ -250,6 +254,7 @@ mod tests {
             steps: 120,
             minutes: 34,
             steps_since: 46,
+            carried: &["- open_url {\"url\": \"https://ci.example\"} → the build page".to_string()],
             since: &since,
             previous: Some("nudge: Read the error first."),
         }
@@ -258,7 +263,8 @@ mod tests {
         assert!(text.contains("Working for 34 min, 120 steps in all, 46 since the last check."));
         assert!(text.contains("[in progress] Build\n[ ] Deploy"));
         assert!(text.contains("The last check said: nudge: Read the error first."));
-        assert!(text.contains("(the last 40; 6 earlier ones left out)"));
+        // 45 calls and a reply still in the conversation, and one before a checkpoint.
+        assert!(text.contains("(the last 40; 7 earlier ones left out)"));
         assert!(text.contains("- run_shell {\"command\": \"npm run build\"} → error: missing module"));
         assert!(text.trim_end().ends_with("- wrote: Still failing."));
     }

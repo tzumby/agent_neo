@@ -7,6 +7,7 @@ mod api;
 mod apns;
 mod browser;
 mod cdp;
+mod checkpoint;
 mod claude;
 mod clock;
 mod config;

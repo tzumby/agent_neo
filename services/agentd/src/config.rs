@@ -86,6 +86,16 @@ pub struct Config {
     pub app_installs: bool,
     /// snapd's socket (local runs and tests can point elsewhere).
     pub snapd_socket: String,
+    /// Checkpoints on long tasks (checkpoint.rs) until the user says in
+    /// Settings: off unless the deployment turns them on (CHECKPOINTS=on).
+    pub checkpoints: bool,
+    /// A task's own work (everything after the request), in characters,
+    /// from which a checkpoint may shorten it: at a finished plan step, or
+    /// when the model saves notes by itself. Shorter work isn't worth what a
+    /// checkpoint costs (the notes, and writing the rest to the cache again).
+    pub checkpoint_min_chars: usize,
+    /// …and from which agentd asks for notes whatever the plan says.
+    pub checkpoint_force_chars: usize,
 }
 
 fn read_kv(path: &Path, into: &mut HashMap<String, String>) -> Result<()> {
@@ -189,6 +199,13 @@ impl Config {
             desktop_broker: get("DESKTOP_BROKER", "/run/neo-desktop/broker.sock").into(),
             app_installs: get("APP_INSTALLS", "off") == "on",
             snapd_socket: get("SNAPD_SOCKET", crate::snaps::SNAPD_SOCKET),
+            checkpoints: get("CHECKPOINTS", "off") == "on",
+            checkpoint_min_chars: get("CHECKPOINT_MIN_CHARS", "60000")
+                .parse()
+                .context("CHECKPOINT_MIN_CHARS")?,
+            checkpoint_force_chars: get("CHECKPOINT_FORCE_CHARS", "150000")
+                .parse()
+                .context("CHECKPOINT_FORCE_CHARS")?,
         })
     }
 }

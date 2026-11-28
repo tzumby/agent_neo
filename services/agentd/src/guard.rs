@@ -50,6 +50,8 @@ pub fn carries_outside_content(tool: &str) -> bool {
             | "app_act"
             | "app_gui"
             | "app_zoom"
+            // What a checkpoint removed from the conversation: those same pages and output.
+            | "look_back"
     )
 }
 
@@ -61,6 +63,8 @@ pub fn label_untrusted(tool: &str, result: String) -> String {
     }
     let source = if tool == "run_shell" {
         "command output"
+    } else if tool == "look_back" {
+        "removed from this conversation"
     } else if tool.starts_with("app_") {
         "desktop app"
     } else {

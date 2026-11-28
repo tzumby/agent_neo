@@ -52,7 +52,7 @@ pub fn composition(request: &Value) -> Composition {
 }
 
 /// A message's text: a string, or its text parts.
-fn text_len(content: &Value) -> usize {
+pub(crate) fn text_len(content: &Value) -> usize {
     match content {
         Value::String(text) => text.len(),
         Value::Array(parts) => parts
@@ -75,7 +75,7 @@ fn images(content: &Value) -> usize {
 
 /// An assistant turn: Claude's content blocks (text, thinking, calls) when
 /// it has them, else its text, reasoning and calls' arguments.
-fn assistant_len(message: &Value) -> usize {
+pub(crate) fn assistant_len(message: &Value) -> usize {
     if let Some(blocks) = message["claude_content"].as_array() {
         return blocks
             .iter()
@@ -216,6 +216,8 @@ pub struct ModelCall<'a> {
     pub cache_miss: Option<(String, Option<i64>)>,
     /// Thinking blocks the API dropped after an edit to the history.
     pub thinking_dropped: Option<usize>,
+    /// Messages a checkpoint removed just before it (checkpoint.rs); 0: none.
+    pub folded: usize,
 }
 
 impl ModelCall<'_> {

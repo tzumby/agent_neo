@@ -1334,6 +1334,8 @@ struct SettingsUpdate {
     pixel_input: Option<bool>,
     /// `auto`, `low`, `medium` or `high` (agentd 0.27.0).
     effort: Option<String>,
+    /// Checkpoints on long tasks (agentd 0.28.0).
+    checkpoints: Option<bool>,
 }
 
 async fn put_settings(State(agent): App, headers: HeaderMap, Json(body): Json<SettingsUpdate>) -> Response {
@@ -1357,6 +1359,12 @@ async fn put_settings(State(agent): App, headers: HeaderMap, Json(body): Json<Se
     if let Some(on) = body.pixel_input
         && on != agent.settings().pixel_input
         && let Err(err) = agent.set_pixel_input(on, caller(&headers).as_deref())
+    {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string());
+    }
+    if let Some(on) = body.checkpoints
+        && on != agent.settings().checkpoints
+        && let Err(err) = agent.set_checkpoints(on, caller(&headers).as_deref())
     {
         return error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string());
     }
@@ -1397,6 +1405,7 @@ async fn put_settings(State(agent): App, headers: HeaderMap, Json(body): Json<Se
         && body.monthly_budget_usd.is_none()
         && body.pixel_input.is_none()
         && body.effort.is_none()
+        && body.checkpoints.is_none()
         && body.auto_approve == Some(true)
     {
         return error(
@@ -1496,6 +1505,24 @@ mod tests {
             StatusCode::OK
         );
         assert!(!agent.settings().pixel_input);
+        // Checkpoints on long tasks: off until turned on, a setting like it.
+        assert!(!settings.checkpoints);
+        assert_eq!(
+            update(json!({"checkpoints": true})).await.status(),
+            StatusCode::OK
+        );
+        assert!(agent.settings().checkpoints);
+        // An unrelated change from an app that doesn't know it leaves it on.
+        assert_eq!(
+            update(json!({"pixel_input": false})).await.status(),
+            StatusCode::OK
+        );
+        assert!(agent.settings().checkpoints);
+        assert_eq!(
+            update(json!({"checkpoints": false})).await.status(),
+            StatusCode::OK
+        );
+        assert!(!agent.settings().checkpoints);
         // Effort: the model's default until the user picks one. This model
         // takes none, which the apps read as nothing to offer.
         assert_eq!(

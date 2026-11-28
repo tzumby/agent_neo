@@ -23,6 +23,7 @@ struct SettingsView: View {
     private let autoApproveDescription = "Eligible shell commands and schedules can run without asking. Browser and app changes, saved keys, direct internet access, and changes to the proxy allowlist still require approval. So do commands flagged for possible data transfer after reading outside content."
     private let pixelInputDescription = "For desktop apps that don't show the agent their buttons and fields, like drawing canvases: it looks at screenshots of the desktop and asks before clicking at points. Web pages never need it."
     private let effortDescription = "How hard the model works on each step. Lower is faster and costs less; higher is more thorough on hard tasks. It applies to the tasks you start from now on."
+    private let checkpointsDescription = "Every step re-reads the whole task so far. With this on, the agent writes notes when a task gets long, and the earlier pages and output are left out of what it re-reads; it can still search them. Long tasks cost less. It applies to the tasks you start from now on."
     private let pixelInputCost = "It costs more: each screenshot adds about 1,500 tokens to every later step of the task, so tasks that use it can cost several times as much. Only Claude and Kimi-K3 get screenshots."
 
     var body: some View {
@@ -119,6 +120,21 @@ struct SettingsView: View {
                         }
                     } footer: {
                         Text(effortDescription).sectionFooter()
+                    }
+                }
+                // agentd 0.28.0.
+                if let checkpoints = status.settings.checkpoints {
+                    Section {
+                        Toggle(
+                            "Checkpoints on long tasks",
+                            isOn: Binding(
+                                get: { checkpoints },
+                                set: { on in
+                                    Task { problem = await store.updateSettings(checkpoints: on, client: client) }
+                                })
+                        )
+                    } footer: {
+                        Text(checkpointsDescription).sectionFooter()
                     }
                 }
                 if status.settings.pixelInputAvailable {

@@ -541,7 +541,10 @@ Roughly, on demand in ca-central-1: the t3a.medium desktop (~$31/month), its
 and the KMS key ($1). That's about **$40/month** while it runs, plus what you
 spend on the model (Claude Opus 4.6 is $5/$25 per million tokens in/out, Opus
 5.5 $4/$20, less for cached input). In the app, Settings → Effort sets how hard
-an Opus model works on each step: lower is faster and costs less. `make stop`
+an Opus model works on each step: lower is faster and costs less. Settings →
+Checkpoints on long tasks (off until you turn it on) has the agent write notes
+when a task gets long and leaves the earlier pages and output out of what
+every step re-reads, which matters most on Together's models. `make stop`
 brings the desktop's part to just its disk.
 Unlimited CPU credits (`cpu_credits`) can add to it under sustained load.
 

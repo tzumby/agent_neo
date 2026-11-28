@@ -75,6 +75,16 @@ import Testing
     #expect(settings.effort == "low" && settings.effortDefault == "medium")
 }
 
+@Test func checkpointsAreUnknownWithoutThem() throws {
+    // An older desktop: no checkpoints, so no toggle.
+    let old = try JSONDecoder().decode(AgentSettings.self, from: Data(#"{"model":"m","allow_actions":true}"#.utf8))
+    #expect(old.checkpoints == nil)
+    let json = #"{"model":"m","allow_actions":true,"checkpoints":false}"#
+    #expect(try JSONDecoder().decode(AgentSettings.self, from: Data(json.utf8)).checkpoints == false)
+    let on = #"{"model":"m","allow_actions":true,"checkpoints":true}"#
+    #expect(try JSONDecoder().decode(AgentSettings.self, from: Data(on.utf8)).checkpoints == true)
+}
+
 @Test func pixelInputIsOffWithoutIt() throws {
     // An older desktop: no Pixel input, so no toggle.
     let old = try JSONDecoder().decode(AgentSettings.self, from: Data(#"{"model":"m","allow_actions":true}"#.utf8))

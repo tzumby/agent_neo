@@ -4,7 +4,9 @@
 # (fake_llm.py), and devdoor serving apps/web from this folder (edits show on
 # reload) the way tailnet-proxy does, with every request signed in as
 # you@example.com. The supervisor checks on a task every 6 steps here (30
-# minutes or 60 steps on a desktop), so "keep checking" gets its card quickly.
+# minutes or 60 steps on a desktop), so "keep checking" gets its card quickly,
+# and a checkpoint comes after a few thousand characters of work (60,000 and
+# 150,000 on a desktop), so "long job" gets one once they're on in Settings.
 #
 #   make web-dev      then open http://127.0.0.1:8088/
 #
@@ -47,7 +49,7 @@ env -i PATH="$PATH" HOME="$work/home" LISTEN="unix:$sock" STATE_DIR="$work/state
   EGRESS_USER_HOSTS="$work/state/allowed-hosts.txt" EGRESS_BASE_HOSTS=".github.com pypi.org" \
   MODEL=zai-org/GLM-5.3 LLM_URL=http://127.0.0.1:8091/v1/chat/completions LLM_API_KEY="$model_key" \
   MEMORY_V2=on DESKTOP_NAME=neo-agent RUST_LOG=agentd=info \
-  REVIEW_EVERY_STEPS=6 PUSH_DEV_ENDPOINTS=on \
+  REVIEW_EVERY_STEPS=6 PUSH_DEV_ENDPOINTS=on CHECKPOINT_MIN_CHARS=3000 CHECKPOINT_FORCE_CHARS=6000 \
   services/agentd/target/debug/agentd >"$work/agentd.log" 2>&1 &
 pids+=($!)
 for _ in $(seq 50); do

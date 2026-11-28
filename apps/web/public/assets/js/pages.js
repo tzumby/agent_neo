@@ -412,6 +412,10 @@ export function mountSettings(store, view, session) {
     const pixel = settings.pixel_input_available
       ? h("input", { type: "checkbox", checked: settings.pixel_input === true })
       : null;
+    // Checkpoints on long tasks (agentd 0.28.0).
+    const checkpoints = settings.checkpoints === undefined
+      ? null
+      : h("input", { type: "checkbox", checked: settings.checkpoints === true });
     const autoApprove = h("input", {
       type: "checkbox", checked: settings.auto_approve === true,
       disabled: !settings.auto_approve && settings.auto_approve_version === undefined,
@@ -467,6 +471,8 @@ export function mountSettings(store, view, session) {
       save(() => store.api.updateSettings({ pixel_input: pixel.checked }),
         (now) => { pixel.checked = now.pixel_input === true; });
     });
+    checkpoints?.addEventListener("change", () => save(() => store.api.updateSettings({ checkpoints: checkpoints.checked }),
+      (now) => { checkpoints.checked = now.checkpoints === true; }));
     autoApprove.addEventListener("change", async () => {
       const enabled = autoApprove.checked;
       if (enabled && !confirm(`Turn on Auto approve?\n\n${autoApproveDescription}`)) {
@@ -505,6 +511,9 @@ export function mountSettings(store, view, session) {
           h("span", null, h("span", { class: "strong" }, "Pixel input"),
             h("span", { class: "muted block" }, "For desktop apps that don't show the agent their buttons and fields, like drawing canvases: it looks at screenshots of the desktop and asks before clicking at points. Web pages never need it."),
             h("span", { class: "cost-warning block" }, pixelCost))),
+        checkpoints && h("label", { class: "toggle" }, checkpoints,
+          h("span", null, h("span", { class: "strong" }, "Checkpoints on long tasks"),
+            h("span", { class: "muted block" }, "Every step re-reads the whole task so far. With this on, the agent writes notes when a task gets long, and the earlier pages and output are left out of what it re-reads; it can still search them. Long tasks cost less. It applies to the tasks you start from now on."))),
         h("label", { class: "toggle" }, autoApprove,
           h("span", null, h("span", { class: "strong" }, "Auto approve"),
             h("span", { class: "muted block" }, autoApproveDescription)))),

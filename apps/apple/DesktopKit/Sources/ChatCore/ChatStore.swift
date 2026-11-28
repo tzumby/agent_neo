@@ -640,18 +640,20 @@ public final class ChatStore {
         }
     }
 
-    /// Changes the model, browser actions, Pixel input or the effort. Returns
+    /// Changes the model, browser actions, Pixel input, the effort or
+    /// checkpoints on long tasks. Returns
     /// what went wrong, for the screen that asked to show (nil: saved). The
     /// status is read again either way, so controls show what the desktop has.
     @discardableResult
     public func updateSettings(
         model: String? = nil, allowActions: Bool? = nil, pixelInput: Bool? = nil, effort: String? = nil,
-        client: AgentClient
+        checkpoints: Bool? = nil, client: AgentClient
     ) async -> String? {
         var problem: String?
         do {
             _ = try await client.updateSettings(
-                model: model, allowActions: allowActions, pixelInput: pixelInput, effort: effort)
+                model: model, allowActions: allowActions, pixelInput: pixelInput, effort: effort,
+                checkpoints: checkpoints)
         } catch {
             problem = "Couldn't save the setting. \(Self.message(error))"
         }

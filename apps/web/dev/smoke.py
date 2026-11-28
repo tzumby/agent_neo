@@ -530,6 +530,27 @@ async def conversations(p, out):
     await chat(last)
     p.check(await p.until(f"{queued} === 0 && {sent}.includes('Waiting for the budget')", 15), "…and what waited starts")
 
+    # Checkpoints on long tasks (agentd 0.28.0): off until turned on in Settings.
+    # Then a long task's conversation is shortened to the agent's notes, it
+    # carries on from them, and it can search what was removed.
+    await idle(last[len("#/chat/"):])
+    await p.js("location.hash = '#/settings'")
+    box = ("[...document.querySelectorAll('#view-settings label.toggle')]"
+           ".find(l => l.textContent.includes('Checkpoints on long tasks'))?.querySelector('input')")
+    if not await p.until(f"!!{box}", 10):
+        print("  skip  checkpoints: this agentd has none")
+        return
+    p.check(await p.js(f"{box}.checked") is False, "Checkpoints on long tasks: off until turned on")
+    await p.js(f"{box}.click()")
+    p.check(await p.until("fetch('/api/v1/settings').then(r => r.json()).then(s => s.checkpoints === true)", 10),
+            "…turned on in Settings")
+    await p.shot(f"{out}/smoke-settings-checkpoints.png")
+    await chat(last)
+    await send("A long job, please")
+    done = "Done after a checkpoint. Looking back found: my earlier reading."
+    p.check(await p.until(f"[...document.querySelectorAll('#view-chat .row-agent')].some(r => r.textContent.includes({json.dumps(done)}))", 40),
+            "a long task is shortened at a checkpoint and carries on from its notes")
+
 
 if __name__ == "__main__":
     out = sys.argv[1] if len(sys.argv) > 1 else "."

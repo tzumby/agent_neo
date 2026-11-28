@@ -348,6 +348,10 @@ public struct AgentSettings: Codable, Sendable, Equatable {
     /// What "auto" means for the chat model. Nil when the model takes no
     /// effort, and on an older desktop: there's no setting to show.
     public let effortDefault: String?
+    /// Checkpoints on long tasks (agentd 0.28.0): the agent writes notes when
+    /// a task gets long, and the earlier pages and output are left out of
+    /// what it re-reads. Nil on an older desktop: no toggle.
+    public var checkpoints: Bool?
 
     enum CodingKeys: String, CodingKey {
         case model
@@ -358,6 +362,7 @@ public struct AgentSettings: Codable, Sendable, Equatable {
         case pixelInputAvailable = "pixel_input_available"
         case effort
         case effortDefault = "effort_default"
+        case checkpoints
     }
 
     public init(from decoder: Decoder) throws {
@@ -371,6 +376,7 @@ public struct AgentSettings: Codable, Sendable, Equatable {
         pixelInputAvailable = try container.decodeIfPresent(Bool.self, forKey: .pixelInputAvailable) ?? false
         effort = try container.decodeIfPresent(String.self, forKey: .effort) ?? "auto"
         effortDefault = try container.decodeIfPresent(String.self, forKey: .effortDefault)
+        checkpoints = try container.decodeIfPresent(Bool.self, forKey: .checkpoints)
     }
 }
 
@@ -525,23 +531,28 @@ public struct AgentClient: Sendable {
     }
 
     public func updateSettings(
-        model: String? = nil, allowActions: Bool? = nil, pixelInput: Bool? = nil, effort: String? = nil
+        model: String? = nil, allowActions: Bool? = nil, pixelInput: Bool? = nil, effort: String? = nil,
+        checkpoints: Bool? = nil
     ) async throws -> AgentSettings {
         struct Update: Encodable {
             let model: String?
             let allowActions: Bool?
             let pixelInput: Bool?
             let effort: String?
+            let checkpoints: Bool?
             enum CodingKeys: String, CodingKey {
                 case model
                 case allowActions = "allow_actions"
                 case pixelInput = "pixel_input"
                 case effort
+                case checkpoints
             }
         }
         return try await send(
             "PUT", "/api/v1/settings",
-            body: Update(model: model, allowActions: allowActions, pixelInput: pixelInput, effort: effort))
+            body: Update(
+                model: model, allowActions: allowActions, pixelInput: pixelInput, effort: effort,
+                checkpoints: checkpoints))
     }
 
     public func setAutoApprove(_ enabled: Bool, expectedVersion: String?) async throws -> AgentSettings {

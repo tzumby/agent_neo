@@ -557,7 +557,7 @@ make desktop          <span class="c"># OS hardening, the display stack, Chrome<
             </tbody>
           </table>
         </div>
-        <p>Plus what you spend on the model: Claude Opus 4.6 is $5 per million tokens in and $25 out, Opus 5.5 $4 and $20, and input read back from the cache costs a tenth of that or less. In the app, Settings → Effort sets how hard an Opus model works on each step: lower is faster and costs less. <code>make stop</code> brings the desktop’s part down to its disk. Unlimited CPU credits (<code>cpu_credits</code>) can add to it under sustained load.</p>
+        <p>Plus what you spend on the model: Claude Opus 4.6 is $5 per million tokens in and $25 out, Opus 5.5 $4 and $20, and input read back from the cache costs a tenth of that or less. In the app, Settings → Effort sets how hard an Opus model works on each step: lower is faster and costs less. Settings → Checkpoints on long tasks (off until you turn it on) has the agent write notes when a task gets long and leaves the earlier pages and output out of what every step re-reads, which matters most on Together’s models. <code>make stop</code> brings the desktop’s part down to its disk. Unlimited CPU credits (<code>cpu_credits</code>) can add to it under sustained load.</p>
       </section>
 
       <!-- Reference: teardown -->

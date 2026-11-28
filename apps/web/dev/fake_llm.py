@@ -16,7 +16,8 @@ last user message, with no real model and no key.
   stuck: run.sh has it check every 6 steps)
 - "long job": writes a lot at each step, so that with Checkpoints on (Settings)
   agentd asks for notes; it saves them, carries on from the checkpoint and
-  looks back at what was removed (run.sh makes a checkpoint come early)
+  looks back at what was removed (run.sh makes a checkpoint come early). With
+  them off it answers after eight steps
 - anything else: a Markdown answer with a table, a list and code
 
 It also answers agentd's supervisor (a system prompt starting "(agentd
@@ -208,6 +209,9 @@ def long_job(messages, said):
             found = "my earlier reading" if "removed entries match" in str(messages[-1].get("content", "")) else "nothing"
             return {"role": "assistant", "content": f"Done after a checkpoint. Looking back found: {found}."}
         return call("look_back", {"query": "release notes"})
+    # With Checkpoints off agentd never asks: the job ends on its own.
+    if sum(m.get("role") == "tool" for m in messages) >= 8:
+        return {"role": "assistant", "content": "Done, with no checkpoint: turn Checkpoints on in Settings to see one."}
     return {**call("list_schedules", {}), "content": READING}
 
 

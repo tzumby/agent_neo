@@ -127,7 +127,7 @@ agentd-evals: ## Evals on this machine against Together (cents per scenario): ME
 	  services/agentd/evals/run.py --agentd services/agentd/target/debug/agentd \
 	  --memory-v2 $(or $(MEMORY_V2),off) $(if $(SCENARIO),--scenario $(SCENARIO)) $(if $(MODEL),--model $(MODEL)) \
 	  $(if $(PROVIDER),--provider $(PROVIDER)) $(if $(BEDROCK_REGION),--region $(BEDROCK_REGION)) \
-	  $(if $(SET),--set $(SET))
+	  $(foreach setting,$(SET),--set $(setting))
 
 # --- tailnet-proxy and the web app -------------------------------------------
 

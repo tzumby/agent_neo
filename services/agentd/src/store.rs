@@ -1643,6 +1643,40 @@ impl Store {
         Ok(())
     }
 
+    /// Puts an Action needed card back as it was: its answer was claimed
+    /// (`remove_pending`) and then nothing could be started for it.
+    pub fn restore_action(&self, action: &Pending) -> Result<()> {
+        let card = if action.card.is_null() {
+            "{}".to_string()
+        } else {
+            action.card.to_string()
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO pending (id, kind, run, card, checkpoint, created, policy_version)
+             VALUES (?1, 'action', ?2, ?3, ?4, ?5, ?6)",
+            params![
+                action.id,
+                action.run,
+                card,
+                action.checkpoint,
+                action.created,
+                action.policy_version
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Action needed cards from before `cutoff` (unix seconds) keep their
+    /// place but not what their task left on them (`set_action_carry`).
+    pub fn clear_stale_carries(&self, cutoff: i64) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "UPDATE pending SET checkpoint = NULL WHERE kind = 'action' AND checkpoint IS NOT NULL AND created < ?1",
+            params![cutoff],
+        )?)
+    }
+
     #[cfg(test)]
     pub fn has_action(&self, id: &str) -> Result<bool> {
         Ok(self.action(id)?.is_some())
@@ -2654,6 +2688,55 @@ mod tests {
         assert!(store.claim_run(1000).unwrap().is_none());
         store.finish_run("b", "done", 2, None, "ok").unwrap();
         assert!(q("b3", 2, 500)); // free again
+    }
+
+    #[test]
+    fn what_a_task_left_on_its_action_needed_card_is_kept_a_day() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        for (card, run) in [("old", "r1"), ("new", "r2")] {
+            store.start_run(run, "x", None, "m", "v", None).unwrap();
+            store.add_action(card, run).unwrap();
+            store
+                .set_action_carry(card, "{\"notes\":[\"what the page said\"]}")
+                .unwrap();
+        }
+        store.start_run("r3", "x", None, "m", "v", None).unwrap();
+        store
+            .park(
+                "parked",
+                "r3",
+                &json!({"kind": "shell"}),
+                "{\"messages\":[]}",
+                "v",
+            )
+            .unwrap();
+        store
+            .read(|conn| {
+                Ok(conn.execute(
+                    "UPDATE pending SET created = 1000 WHERE id IN ('old', 'parked')",
+                    [],
+                )?)
+            })
+            .unwrap();
+        assert_eq!(store.clear_stale_carries(2000).unwrap(), 1);
+        // The old card is still a card, to be answered whenever: without what it held.
+        let old = store.action("old").unwrap().unwrap();
+        assert_eq!(old.checkpoint, None);
+        assert!(store.action("new").unwrap().unwrap().checkpoint.is_some());
+        // A parked task's own checkpoint isn't this one's to clear.
+        assert!(store.parked("parked").unwrap().unwrap().checkpoint.is_some());
+        // A card that was claimed and then couldn't be acted on goes back whole.
+        let card = store.action("new").unwrap().unwrap();
+        assert!(store.remove_pending("new").unwrap());
+        assert!(store.action("new").unwrap().is_none());
+        store.restore_action(&card).unwrap();
+        let back = store.action("new").unwrap().unwrap();
+        assert_eq!(
+            (&back.checkpoint, back.created, &back.run),
+            (&card.checkpoint, card.created, &card.run)
+        );
+        // Twice does no harm.
+        store.restore_action(&card).unwrap();
     }
 
     #[test]

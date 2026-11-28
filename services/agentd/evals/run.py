@@ -726,6 +726,9 @@ def main():
     if args.compare:
         compare(*args.compare)
         return
+    for pair in args.set:
+        if "=" not in pair or pair.startswith("="):
+            parser.error(f"--set takes KEY=VALUE, not {pair!r}")
     if not args.agentd:
         sys.exit("--agentd is required")
     if args.provider == "bedrock":

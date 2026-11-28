@@ -1625,6 +1625,13 @@ impl Agent {
     /// conversation's queue. True if any. The caller starts what's queued.
     pub(crate) fn expire_stale_cards(&self, session: Option<&str>) -> bool {
         let cutoff = unix_now() - APPROVAL_TTL_SECS;
+        // An Action needed card can be answered any time, but what its task
+        // left on it (notes, a log quoting pages and output) isn't kept past
+        // the day a parked task's conversation is: after that "I'm done"
+        // starts from the chat's history.
+        if let Err(err) = self.store.clear_stale_carries(cutoff) {
+            tracing::warn!(%err, "couldn't clear what old Action needed cards held");
+        }
         let mut any = false;
         for parked in self.store.stale_cards(cutoff).unwrap_or_default() {
             let of = self.session_of(&parked.run).unwrap_or_else(main_session);
@@ -2097,9 +2104,23 @@ impl Agent {
         };
         let tab = action.card["tab"].as_str().map(String::from);
         // What the task that asked left on its card, for the one starting now.
-        let posted = self
-            .post_to(&session, text.to_string(), by.clone(), tab, action.checkpoint)
-            .map_err(|_| StartError::NotFound)?;
+        let posted = match self.post_to(
+            &session,
+            text.to_string(),
+            by.clone(),
+            tab,
+            action.checkpoint.clone(),
+        ) {
+            Ok(posted) => posted,
+            Err(_) => {
+                // Nothing started (no model key, say): the card goes back as
+                // it was, with what it holds, for another try.
+                if let Err(err) = self.store.restore_action(&action) {
+                    tracing::warn!(%err, card = %id, "couldn't put an Action needed card back");
+                }
+                return Err(StartError::NotFound);
+            }
+        };
         self.emit(
             "action.resolved",
             json!({"id": id, "choice": if done { "done" } else { "skip" }, "by": by, "session": session}),
@@ -2297,7 +2318,9 @@ impl Agent {
             long_prefix: Some(long_prefix),
             effort,
             opening: Some(messages_len),
-            checkpoints: Some(settings.checkpoints),
+            // Where the limits rule them out (CHECKPOINT_MIN_CHARS=0), a
+            // task has neither their tools nor their rule.
+            checkpoints: Some(settings.checkpoints && self.cfg.checkpoint_min_chars > 0),
             notes: Vec::new(),
             log: Vec::new(),
             denied: Vec::new(),
@@ -3046,8 +3069,7 @@ impl Agent {
             // The model's next turn.
             state.step += 1;
             let step = state.step;
-            let budget = Self::output_budget(state);
-            let cut = guard::enforce_budget(&mut state.messages, budget);
+            let cut = guard::enforce_budget(&mut state.messages, guard::TOOL_OUTPUT_BUDGET);
             if cut > 0 {
                 tracing::info!(task = %task_id, step, cut, "trimmed old tool output from the context");
             }
@@ -3167,6 +3189,19 @@ impl Agent {
             }
             state.empty_retries = 0;
             if calls.is_empty() {
+                // agentd had just asked for notes, and the reply is words
+                // without a call: notes written out as text, which would end
+                // the task there with them as its answer, or the answer the
+                // model was about to give anyway. It says which, once.
+                let asked = state.messages.len() >= 2
+                    && state.messages[state.messages.len() - 2]["content"] == checkpoint::ASK;
+                if checkpoints && asked {
+                    tracing::info!(task = %task_id, step, "a reply in words to the request for notes: asking which");
+                    state
+                        .messages
+                        .push(json!({"role": "user", "content": checkpoint::NO_CALL}));
+                    continue;
+                }
                 // Models sometimes ask for a sign-in in their answer, which ends the task
                 // with no way for the user to reach the tab. Remind them once.
                 if !state.reminded && browser.looks_like_sign_in().await {
@@ -3497,8 +3532,7 @@ impl Agent {
         state
             .messages
             .push(json!({"role": "user", "content": tools::wrap_up(why)}));
-        let budget = Self::output_budget(state);
-        guard::enforce_budget(&mut state.messages, budget);
+        guard::enforce_budget(&mut state.messages, guard::TOOL_OUTPUT_BUDGET);
         let sees = state.vision.unwrap_or_else(|| self.pixel_input(&state.model));
         let mut request = json!({
             "model": state.model, "messages": self.outgoing(state, sees, hints), "tools": schemas,
@@ -3629,16 +3663,6 @@ impl Agent {
         0
     }
 
-    /// How much old tool output a task's conversation holds before the
-    /// oldest is cut (guard.rs). Twice as much while checkpoints are at work:
-    /// a checkpoint removes it with the model's notes in its place, which is
-    /// better than a blind cut just before one. A model that won't write
-    /// notes gets the usual limit.
-    fn output_budget(state: &RunState) -> usize {
-        let checkpoints = state.checkpoints == Some(true) && state.asks_unanswered < checkpoint::ASKS_AT_MOST;
-        guard::TOOL_OUTPUT_BUDGET * if checkpoints { 2 } else { 1 }
-    }
-
     /// A checkpoint: the task's work so far (`messages[opening..]`) becomes
     /// the model's notes and agentd's account of where things stand, with
     /// the results of the last reply (from `tail`, an index into the work)
@@ -3708,6 +3732,13 @@ impl Agent {
             tail: &work[tail..],
         }
         .message();
+        // A plan the user edited on its card is kept as they wrote it: if a
+        // saved key's value is in a step, the model gets its name, as when
+        // the plan was approved.
+        let message = match message["content"].as_str() {
+            Some(text) => json!({"role": "user", "content": self.secrets.redact(text)}),
+            None => message,
+        };
         state.log.extend(checkpoint::lines(&work[tail..], is_memory_tool));
         keep(&mut state.log, checkpoint::LOG_KEEP);
         state.messages.push(checkpoint::notes_message(&state.notes));
@@ -3756,6 +3787,8 @@ impl Agent {
             previous: state.review.previous.as_deref(),
         }
         .text();
+        // The plan may be the user's own edit of it, kept as they wrote it.
+        let digest = self.secrets.redact(&digest);
         let request = supervise::request(&state.model, &digest);
         let started = Instant::now();
         let review = match self.llm.chat(&request).await {
@@ -9888,7 +9921,11 @@ mod checkpoint_tests {
         );
         // What went is kept for look_back, again without memory's.
         let archived = agent.store.archived("t1").unwrap();
-        assert_eq!(archived.len(), 7, "two things written and five calls");
+        assert_eq!(
+            archived.len(),
+            6,
+            "two things written and four calls: the notes are kept as notes"
+        );
         assert!(archived.iter().all(|row| row.checkpoint == 1));
         assert!(
             archived
@@ -9956,7 +9993,7 @@ mod checkpoint_tests {
                 && text.contains("- list_schedules {} → no")
         );
         let archived = agent.store.archived("t1").unwrap();
-        assert_eq!(archived.len(), 10, "one thing written and two calls more");
+        assert_eq!(archived.len(), 8, "one thing written and one call more");
         assert!(
             archived.iter().all(|row| !row.content.contains("Checkpoint 1")
                 && !row.content.starts_with(checkpoint::NOTES_HEAD))
@@ -10010,9 +10047,6 @@ mod checkpoint_tests {
         state.messages.extend(turn("c6"));
         agent.checkpoint(&mut state);
         assert_eq!(asks(&state), 2);
-        // Meanwhile old tool output isn't cut at the usual size: the
-        // checkpoint that's coming removes it with notes in its place.
-        assert_eq!(Agent::output_budget(&state), 2 * guard::TOOL_OUTPUT_BUDGET);
         // A third time, and that's all for a model that doesn't answer: the
         // task goes on as one without checkpoints would.
         for (step, id, asked) in [(11, "c7", 3), (15, "c8", 3), (30, "c9", 3)] {
@@ -10021,11 +10055,9 @@ mod checkpoint_tests {
             assert_eq!(agent.checkpoint(&mut state), 0);
             assert_eq!(asks(&state), asked, "at step {step}");
         }
-        assert_eq!(Agent::output_budget(&state), guard::TOOL_OUTPUT_BUDGET);
         // Notes at last: asked again when it's time, as at the start.
         agent.save_progress(&mut state, &json!({"notes": NOTES}));
         assert_eq!(state.asks_unanswered, 0);
-        assert_eq!(Agent::output_budget(&state), 2 * guard::TOOL_OUTPUT_BUDGET);
 
         // Past the limit with no plan at all: asked.
         let mut unplanned = a_task(&agent, [turn("d1"), turn("d2"), turn("d3")].concat());
@@ -10166,7 +10198,7 @@ mod checkpoint_tests {
         // What went can be searched, as outside content.
         let found = last(turns[5]);
         assert!(
-            found.starts_with("<untrusted source=\"removed from this conversation\">\n3 of the 8 removed"),
+            found.starts_with("<untrusted source=\"removed from this conversation\">\n3 of the 7 removed"),
             "{found}"
         );
         assert!(found.contains("thinking aloud thinking aloud"), "{found}");
@@ -10299,6 +10331,145 @@ mod checkpoint_tests {
         let old = load_parked_state(&kept.replace("\"checkpoints\":null,", "")).unwrap();
         assert_eq!(old.checkpoints, None);
         assert!(old.notes.is_empty() && old.log.is_empty() && old.review.carried.is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_never_shows_a_saved_keys_value() {
+        let (agent, dir) = agent_with_checkpoints("http://127.0.0.1:1/unused");
+        agent
+            .secrets
+            .put("GITHUB_TOKEN", "ghp_test_value_123456")
+            .unwrap();
+        let mut state = a_task(
+            &agent,
+            vec![
+                reply(&long(), &[("c1", "list_schedules", json!({}))]),
+                result("c1", "no schedules"),
+                reply(&long(), &[("c2", "save_progress", json!({"notes": NOTES}))]),
+                result("c2", "ok: saved."),
+            ],
+        );
+        // A step as the user rewrote it on the plan's card: kept as written.
+        state.plan = plan::parse(&json!({"items": [
+            {"step": "Push with ghp_test_value_123456", "status": "in_progress"},
+        ]}))
+        .unwrap();
+        // Notes can't hold one either, whatever the model wrote.
+        agent.save_progress(
+            &mut state,
+            &json!({"notes": format!("{NOTES} The token is ghp_test_value_123456.")}),
+        );
+        assert_eq!(agent.checkpoint(&mut state), 4);
+        let sent = json!(state.messages[2..]).to_string();
+        assert!(!sent.contains("ghp_test_value_123456"), "{sent}");
+        assert!(
+            sent.contains("[in progress] Push with [secret GITHUB_TOKEN]"),
+            "{sent}"
+        );
+        assert!(sent.contains("The token is [secret GITHUB_TOKEN]."), "{sent}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn notes_written_out_in_words_dont_end_the_task() {
+        // The model answers agentd's request for notes in words, with no
+        // call: asked which it was, it saves them and carries on.
+        let notes_in_words =
+            "Notes so far: the schedules are empty, and the build page is https://ci.example/acme.";
+        let run = |after_the_question: fn() -> Value, last: &'static str| async move {
+            let turn = Arc::new(AtomicUsize::new(0));
+            let (model, seen) = scripted_model(move |request| {
+                if !is_turn(request) {
+                    return says("{}");
+                }
+                match turn.fetch_add(1, Ordering::SeqCst) {
+                    0..=2 => reply(&long(), &[("c", "list_schedules", json!({}))]),
+                    3 => says(notes_in_words),
+                    4 => after_the_question(),
+                    _ => says(last),
+                }
+            })
+            .await;
+            let (agent, dir) = agent_with_checkpoints(&model);
+            agent.post(MAIN, "sort out the schedules".into(), None).unwrap();
+            until("it answers", || !events(&agent, "task.finished").is_empty()).await;
+            let said: Vec<String> = events(&agent, "message")
+                .iter()
+                .filter(|m| m["role"] == "assistant")
+                .map(|m| m["text"].as_str().unwrap().to_string())
+                .collect();
+            let turns: Vec<Value> = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| is_turn(r))
+                .cloned()
+                .collect();
+            std::fs::remove_dir_all(dir).ok();
+            (said, turns)
+        };
+        let (said, turns) = run(
+            || reply("", &[("s", "save_progress", json!({"notes": NOTES}))]),
+            "All done.",
+        )
+        .await;
+        assert_eq!(last(&turns[3]), checkpoint::ASK);
+        assert_eq!(last(&turns[4]), checkpoint::NO_CALL);
+        // The notes weren't taken for the answer: the user sees the real one only.
+        assert_eq!(said, ["All done."]);
+        // And with them saved, the conversation is shortened as usual.
+        assert_eq!(
+            roles(&turns[5]["messages"]),
+            ["system", "user", "assistant", "user"]
+        );
+        // It was the answer after all (the request for notes came just as the
+        // task finished): given again, it's the answer, and nothing more is asked.
+        let (said, turns) = run(|| says("Nothing is scheduled."), "unused").await;
+        assert_eq!(said, ["Nothing is scheduled."]);
+        assert_eq!(turns.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn where_the_limits_rule_checkpoints_out_a_task_has_none_of_them() {
+        let (model, seen) = scripted_model(|_| says("Hello.")).await;
+        let (agent, dir) = agent_with_checkpoints(&model);
+        let mut cfg = agent.cfg.clone();
+        drop(agent);
+        // CHECKPOINT_MIN_CHARS=0: no checkpoints, whatever Settings says.
+        cfg.checkpoint_min_chars = 0;
+        let agent = Arc::new(Agent::new(cfg).unwrap());
+        assert!(agent.settings().checkpoints);
+        agent.post(MAIN, "hi".into(), None).unwrap();
+        until("it answers", || !events(&agent, "task.finished").is_empty()).await;
+        let seen = seen.lock().unwrap();
+        let first = seen.iter().find(|r| is_turn(r)).unwrap();
+        assert!(!tool_names(first).contains(&"save_progress"));
+        assert!(!serde_json::to_string(first).unwrap().contains("save_progress"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_starts_nothing_leaves_the_action_needed_card_as_it_was() {
+        let (agent, dir) = test_agent();
+        let mut cfg = agent.cfg.clone();
+        drop(agent);
+        // No model key: "I'm done" can't start its task.
+        cfg.keys = Vec::new();
+        let agent = Arc::new(Agent::new(cfg).unwrap());
+        agent
+            .store
+            .start_run("t1", "post the notes", None, "zai-org/GLM-5.3", "v", None)
+            .unwrap();
+        agent.store.add_action("a1", "t1").unwrap();
+        let carry = json!({"plan": [], "tainted": true, "log": ["- open_url {} → a page"], "notes": [NOTES]})
+            .to_string();
+        agent.store.set_action_carry("a1", &carry).unwrap();
+        assert!(agent.resolve_action("a1", true, Some("me".into())).is_err());
+        // Still there, with what the task left on it, for when there's a key.
+        let card = agent.store.action("a1").unwrap().expect("the card");
+        assert_eq!(card.checkpoint.as_deref(), Some(carry.as_str()));
+        assert!(events(&agent, "action.resolved").is_empty());
         std::fs::remove_dir_all(dir).ok();
     }
 

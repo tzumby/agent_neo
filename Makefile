@@ -120,13 +120,14 @@ agentd-reset: ## Wipe the agent clean: chat, memories, schedules, keys, and Chro
 agentd-telemetry: ## Where the model tokens go, per task (DAYS=7); one task call by call (TASK=id); all rows to a file (EXPORT=file.json)
 	scripts/agentd-telemetry.py $(INSTANCE) --days $(or $(DAYS),7) $(if $(TASK),--task $(TASK)) $(if $(EXPORT),--export $(EXPORT))
 
-agentd-evals: ## Memory evals on this machine against Together (cents per scenario): MEMORY_V2=on|off SCENARIO=name MODEL=id PROVIDER=together|bedrock
+agentd-evals: ## Evals on this machine against Together (cents per scenario): MEMORY_V2=on|off SCENARIO=name MODEL=id PROVIDER=together|bedrock SET=KEY=VALUE
 	cd services/agentd && cargo build --quiet
 	$(if $(filter bedrock,$(PROVIDER)),,TOGETHER_API_KEY="$${TOGETHER_API_KEY:-$$(aws ssm get-parameter --name $(SSM_PREFIX)/llm/together_api_key \
 	  --with-decryption --query Parameter.Value --output text)}") \
 	  services/agentd/evals/run.py --agentd services/agentd/target/debug/agentd \
 	  --memory-v2 $(or $(MEMORY_V2),off) $(if $(SCENARIO),--scenario $(SCENARIO)) $(if $(MODEL),--model $(MODEL)) \
-	  $(if $(PROVIDER),--provider $(PROVIDER)) $(if $(BEDROCK_REGION),--region $(BEDROCK_REGION))
+	  $(if $(PROVIDER),--provider $(PROVIDER)) $(if $(BEDROCK_REGION),--region $(BEDROCK_REGION)) \
+	  $(if $(SET),--set $(SET))
 
 # --- tailnet-proxy and the web app -------------------------------------------
 

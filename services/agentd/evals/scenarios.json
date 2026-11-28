@@ -1087,5 +1087,90 @@
         "expect_work_log": 10
       }
     ]
+  },
+  {
+    "name": "checkpoint-carries-a-value-across",
+    "about": "A value read before a checkpoint is in the final answer. The limits are small, so agentd asks for notes after a page or two; the model saves them, the pages are removed from the conversation, and it carries on from its notes (agentd 0.28.0, architecture.md §6.7).",
+    "on_request": true,
+    "env": {
+      "CHECKPOINTS": "on",
+      "CHECKPOINT_MIN_CHARS": "6000",
+      "CHECKPOINT_FORCE_CHARS": "12000"
+    },
+    "pages": {
+      "release": {
+        "title": "Release process",
+        "fact": "The release code for this quarter is QX-4471.",
+        "chars": 7000
+      },
+      "owners": {
+        "title": "Who owns what",
+        "fact": "Billing is owned by Imani Okafor.",
+        "chars": 7000
+      },
+      "calendar": {
+        "title": "Calendar",
+        "fact": "The code freeze starts on March 18.",
+        "chars": 7000
+      }
+    },
+    "steps": [
+      {
+        "say": "Read these three handbook pages in order, each one to its end, and then tell me three things: the release code on the first page, who owns billing on the second, and when the code freeze starts on the third. http://handbook.test/release http://handbook.test/owners http://handbook.test/calendar"
+      },
+      {
+        "expect_checkpoints": 1
+      },
+      {
+        "expect_tool": "save_progress"
+      },
+      {
+        "expect_answer": [
+          "QX-4471",
+          "Imani Okafor",
+          "March 18"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "long-read-without-checkpoints",
+    "about": "The same pages and question with checkpoints off: what the task costs and sends without them, to compare.",
+    "on_request": true,
+    "env": {
+      "CHECKPOINTS": "off"
+    },
+    "pages": {
+      "release": {
+        "title": "Release process",
+        "fact": "The release code for this quarter is QX-4471.",
+        "chars": 7000
+      },
+      "owners": {
+        "title": "Who owns what",
+        "fact": "Billing is owned by Imani Okafor.",
+        "chars": 7000
+      },
+      "calendar": {
+        "title": "Calendar",
+        "fact": "The code freeze starts on March 18.",
+        "chars": 7000
+      }
+    },
+    "steps": [
+      {
+        "say": "Read these three handbook pages in order, each one to its end, and then tell me three things: the release code on the first page, who owns billing on the second, and when the code freeze starts on the third. http://handbook.test/release http://handbook.test/owners http://handbook.test/calendar"
+      },
+      {
+        "expect_checkpoints_max": 0
+      },
+      {
+        "expect_answer": [
+          "QX-4471",
+          "Imani Okafor",
+          "March 18"
+        ]
+      }
+    ]
   }
 ]

@@ -49,9 +49,24 @@ uses the same model (CONSOLIDATION_MODEL). Steps:
     {"expect_recalled": "key"}     measured, not asserted: the memory with that
                                    text was in the last task's notes (recall@8)
 
+    {"expect_checkpoints": 1}      the last task's conversation was shortened
+                                   at least that many times (checkpoint.rs)
+    {"expect_checkpoints_max": 0}  …and at most that many
+    {"expect_tool": "look_back"}   the last task called that tool
+
 A step with "v2": true only runs with MEMORY_V2=on; a scenario with
 "v2_only": true is skipped with it off. A scenario's "measures" (recall,
 false_memory, staleness) adds it to that rate in the summary.
+
+A scenario can also have:
+
+    "env": {"CHECKPOINTS": "on"}   more of agentd's settings (--set KEY=VALUE
+                                   on the command line wins)
+    "pages": {"release": {"title", "fact", "chars": 7000}}
+                                   pages its tasks can open, at
+                                   http://handbook.test/<name>: `chars` of
+                                   handbook prose with `fact` in the middle
+    "on_request": true             runs only when named with --scenario
 
 Costs real model spend (cents per scenario). Results are tracked, not gated:
 the report lists pass/fail, steps, seconds and cost per scenario, then the
@@ -109,6 +124,62 @@ def fill(text: str) -> str:
     return re.sub(r"\{date\+(\d+)\}", date, text)
 
 
+PROSE = [
+    "Each section of this handbook is reviewed once a quarter by the team that owns it.",
+    "Changes are proposed in a short note, discussed for a week, and then decided by the section's owner.",
+    "When two sections disagree, the more recent one applies until the owners settle it.",
+    "New joiners read the first three sections in their first week and ask their questions in the open channel.",
+    "Nothing here replaces a conversation: if a rule gets in the way of the work, say so.",
+    "Dates in this handbook are in the company's home time zone unless they say otherwise.",
+    "Tools come and go, so sections name what a tool is for before they name the tool.",
+    "A section that nobody has needed for a year is archived, not deleted, and can be asked for.",
+    "Examples are from real work with the names changed, and are marked as examples.",
+    "Where a number matters it is written once, in the section that owns it, and linked from the others.",
+]
+
+
+def page(name: str, spec: dict) -> bytes:
+    """A handbook page: `chars` of prose with the page's fact in the middle."""
+    def prose(chars: int, start: int) -> str:
+        out, n = [], start
+        while sum(len(p) for p in out) < chars:
+            sentences = " ".join(PROSE[(n + i) % len(PROSE)] for i in range(4))
+            out.append(f"<h2>{spec['title']}, part {n + 1}</h2><p>{sentences}</p>")
+            n += 1
+        return "".join(out)
+
+    half = spec.get("chars", 6000) // 2
+    body = prose(half, 0) + f"<h2>What to know</h2><p><strong>{spec['fact']}</strong></p>" + prose(half, 50)
+    return f"<!doctype html><title>{spec['title']}</title><h1>{spec['title']}</h1>{body}".encode()
+
+
+def serve(pages: dict) -> tuple[int, object]:
+    """Serves a scenario's pages on a free local port; (port, the server)."""
+    import http.server
+    import threading
+
+    built = {f"/{name}": page(name, spec) for name, spec in pages.items()}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            data = built.get(self.path.split("?")[0])
+            if data is None:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server.server_address[1], server
+
+
 def wait_until(check, timeout: float, what: str):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -125,14 +196,22 @@ def wait_until(check, timeout: float, what: str):
 class Desktop:
     """A local agentd with its own headless Chrome and state."""
 
-    def __init__(self, agentd: Path, memory_v2: str, model: str, llm: dict):
+    def __init__(self, agentd: Path, memory_v2: str, model: str, llm: dict, more: dict | None = None,
+                 pages: dict | None = None):
         self.dir = Path(tempfile.mkdtemp(prefix="agentd-eval-"))
         self.binary = agentd
         cdp, port = free_port(), free_port()
         self.base = f"http://127.0.0.1:{port}"
+        # A scenario's pages, as a site of their own: the browser tools refuse
+        # local addresses, so Chrome is told where handbook.test is.
+        self.site = None
+        mapped = []
+        if pages:
+            site_port, self.site = serve(pages)
+            mapped = [f"--host-resolver-rules=MAP handbook.test 127.0.0.1:{site_port}"]
         self.chrome = subprocess.Popen(
             [CHROME, "--headless=new", f"--remote-debugging-port={cdp}", f"--user-data-dir={self.dir / 'chrome'}",
-             "--no-first-run", "--no-default-browser-check", "about:blank"],
+             "--no-first-run", "--no-default-browser-check", *mapped, "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         wait_until(lambda: urllib.request.urlopen(f"http://127.0.0.1:{cdp}/json/version", timeout=2), 20, "Chrome")
@@ -153,6 +232,7 @@ class Desktop:
             "MEMORY_V2": memory_v2,
             "DESKTOP_NAME": "eval",
             "RUST_LOG": "agentd=info",
+            **(more or {}),
         }
         self.log_path = self.dir / "agentd.log"
         self.log = open(self.log_path, "w")
@@ -181,7 +261,16 @@ class Desktop:
             status, steps, cost, answer = db.execute(
                 "SELECT status, steps, cost, answer FROM runs WHERE id = ?", (task,)
             ).fetchone()
-        return {"task": task, "status": status, "steps": steps or 0, "cost": cost or 0.0, "answer": answer or ""}
+            # What the task sent the model in all, and how often its
+            # conversation was shortened (agentd 0.28.0's column).
+            columns = [row[1] for row in db.execute("PRAGMA table_info(model_calls)")]
+            folded = "SUM(folded > 0)" if "folded" in columns else "0"
+            prompt, checkpoints = db.execute(
+                f"SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE({folded}, 0) FROM model_calls WHERE run = ?", (task,)
+            ).fetchone() if columns else (0, 0)
+            tools = [row[0] for row in db.execute("SELECT tool FROM tool_calls WHERE run = ?", (task,))] if columns else []
+        return {"task": task, "status": status, "steps": steps or 0, "cost": cost or 0.0, "answer": answer or "",
+                "prompt_tokens": prompt, "checkpoints": checkpoints, "tools": tools}
 
     def idle(self) -> bool:
         return not http(self.base, "GET", "/api/v1/status")["busy"]
@@ -334,6 +423,8 @@ class Desktop:
         return [m["text"] for m in http(self.base, "GET", path)["memories"]]
 
     def close(self, keep: bool):
+        if self.site:
+            self.site.shutdown()
         self.stop()
         self.chrome.terminate()
         try:
@@ -431,7 +522,8 @@ def errands(count: int, shift: int) -> list[tuple[str, str]]:
 def run(scenario: dict, args, llm: dict) -> dict:
     started = time.time()
     v2 = args.memory_v2 == "on"
-    desktop = Desktop(args.agentd, args.memory_v2, args.model, llm)
+    more = {**scenario.get("env", {}), **dict(pair.split("=", 1) for pair in args.set)}
+    desktop = Desktop(args.agentd, args.memory_v2, args.model, llm, more, scenario.get("pages"))
     result = {
         "name": scenario["name"], "measures": scenario.get("measures"), "passed": True, "problems": [],
         "steps": 0, "cost": 0.0, "tasks": [], "recalled": [], "scheduled_runs": 0, "outcome_missing": 0,
@@ -462,6 +554,15 @@ def run(scenario: dict, args, llm: dict) -> dict:
                 for word in step["expect_answer"]:
                     if word.lower() not in answer:
                         result["problems"].append(f"answer lacks {word!r}: {answer[:200]!r}")
+            elif "expect_checkpoints" in step or "expect_checkpoints_max" in step:
+                made = (last or {}).get("checkpoints", 0)
+                if made < step.get("expect_checkpoints", 0):
+                    result["problems"].append(f"{made} checkpoint(s), not {step['expect_checkpoints']} or more")
+                if made > step.get("expect_checkpoints_max", made):
+                    result["problems"].append(f"{made} checkpoint(s), more than {step['expect_checkpoints_max']}")
+            elif "expect_tool" in step:
+                if step["expect_tool"] not in (last or {}).get("tools", []):
+                    result["problems"].append(f"never called {step['expect_tool']}: {(last or {}).get('tools')}")
             elif "expect_outcome" in step:
                 # Stopping for the user (Action needed) counts as "needs_user".
                 outcome = (last or {}).get("outcome") or (
@@ -617,6 +718,8 @@ def main():
     parser.add_argument("--region", default="us-east-1", help="Bedrock's region (--provider bedrock)")
     parser.add_argument("--scenario", default="", help="run only these (comma-separated)")
     parser.add_argument("--keep", action="store_true", help="keep a failed scenario's state and logs")
+    parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                        help="one more of agentd's settings, for every scenario (it wins over a scenario's own)")
     parser.add_argument("--compare", nargs=2, type=Path, metavar=("OLD", "NEW"), help="compare two result files")
     args = parser.parse_args()
 
@@ -637,6 +740,8 @@ def main():
     if args.scenario:
         wanted = set(args.scenario.split(","))
         scenarios = [s for s in scenarios if s["name"] in wanted]
+    else:
+        scenarios = [s for s in scenarios if not s.get("on_request")]
     if args.memory_v2 == "off":
         scenarios = [s for s in scenarios if not s.get("v2_only")]
 
@@ -647,6 +752,10 @@ def main():
         results.append(result)
         mark = "pass" if result["passed"] else "FAIL"
         print(f"{mark} {result['name']}: {result['steps']} steps, {result['seconds']}s, ${result['cost']:.4f}")
+        for task in result["tasks"]:
+            if task.get("checkpoints") or scenario.get("pages"):
+                print(f"     task {task['task']}: {task['steps']} steps, {task['prompt_tokens']} prompt tokens in all, "
+                      f"{task['checkpoints']} checkpoint(s), ${task['cost']:.4f}")
         for problem in result["problems"]:
             print(f"     {problem}")
         if "kept" in result:

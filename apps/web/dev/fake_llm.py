@@ -132,8 +132,9 @@ def reply(messages, tools=(), body=None):
     if first.get("role") == "system" and str(first.get("content", "")).startswith(SUPERVISOR):
         verdict = STUCK if "keep checking" in (text or "").lower() else PROGRESSING
         return {"role": "assistant", "content": json.dumps(verdict)}
-    # A task stopped (or out of time): what's done and what's left, no tools.
-    if tools and body.get("tool_choice") == "none" and (text or "").startswith("(agentd)"):
+    # A task stopped (or out of time): what's done and what's left, in words
+    # (agentd's note says so; it no longer turns the tools off for it).
+    if (text or "").startswith("(agentd)") and "You can't use tools any more." in text:
         return {"role": "assistant", "content": SUMMARY}
     # The task's own request: agentd's notes to the model (a nudge, the user's
     # "keep going" on a stuck card) don't change what it's doing.

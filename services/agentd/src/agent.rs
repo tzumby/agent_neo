@@ -190,8 +190,8 @@ fn within_history_budget(mut history: Vec<HistoryEntry>, budget: usize) -> Vec<H
 /// A parked task's checkpoint keeps no memory text: memory lives in the memory
 /// table only, so forgetting, editing or purging a memory leaves no copy behind
 /// in `pending` (the same reason the v8 migration strips memory steps' args),
-/// and a resumed task gets its notes fresh (`run_loop`) rather than a stale or
-/// forgotten note. That covers the system prompt (its standing notes), memory
+/// and a resumed task gets its notes from that table (`run_loop`: the same
+/// ones, by id, as they are now) rather than a stale or forgotten copy. That covers the system prompt (its standing notes), memory
 /// calls that already ran (their arguments) and their results (search hits).
 /// Calls still queued haven't run: their arguments are the model's request,
 /// not stored memory, and they run as written when the task resumes.
@@ -374,6 +374,22 @@ struct RunState {
     /// and the cache would miss all of it; the call resumed on says it.
     #[serde(default)]
     clock: String,
+    /// The facts and work-log entries the task's notes showed when it
+    /// started (memory v2): their ids only, since a checkpoint keeps no
+    /// memory text. A resume shows the same ones again rather than searching
+    /// anew, so the conversation behind them is read from the prompt cache.
+    #[serde(default)]
+    recalled: Option<Vec<i64>>,
+    /// The saved keys as the system prompt first listed them (names and
+    /// labels). A key saved or removed later doesn't change the prompt ahead
+    /// of the conversation: request_secret's result names a new one.
+    #[serde(default)]
+    keys: Option<String>,
+    /// Whether the task's model gets screenshots and the pixel tools: Pixel
+    /// input as it was set when the task started. Turning it on or off
+    /// changes the tools, so it applies to the tasks started after.
+    #[serde(default)]
+    vision: Option<bool>,
 }
 
 fn main_session() -> String {
@@ -943,7 +959,8 @@ impl Agent {
         }
     }
 
-    /// Turns Pixel input on or off; tasks started (or resumed) after it use it.
+    /// Turns Pixel input on or off, for the tasks started after: one under way
+    /// keeps its tools as they were (`RunState.vision`).
     pub fn set_pixel_input(&self, on: bool, by: Option<&str>) -> Result<Settings> {
         self.store
             .set_setting("pixel_input", if on { "true" } else { "false" })?;
@@ -1968,6 +1985,9 @@ impl Agent {
             session,
             sent: telemetry::Sent::default(),
             clock: String::new(),
+            recalled: None,
+            keys: None,
+            vision: None,
         };
         if let Some(command) = memory_command {
             match self.apply_memory_command(&state.task, command, by.as_deref()) {
@@ -2291,21 +2311,26 @@ impl Agent {
         } else {
             (state.clock != now).then(|| format!("\n\n(agentd: it's now {now} for the user.)"))
         };
+        // What sits ahead of the conversation is settled when the task starts
+        // and the same after a card: its notes, the saved keys' list and the
+        // tools. A change there would have the prompt cache write the whole
+        // conversation again, and Opus 5.5 lose its thinking so far.
         let (standing, hints) = if self.cfg.memory_v2 {
             let request = state.memory_query.as_deref().unwrap_or(&state.request);
-            let recall = self.recall(&state.task, request, state.schedule_id);
+            let recall = self.recall(&state.task, request, state.schedule_id, state.recalled.as_deref());
+            state.recalled.get_or_insert_with(|| recall.recalled.clone());
             (recall.standing, recall.hints)
         } else {
             self.memory_prompt()
         };
-        // Pixel input, as set now: for this stretch of the task.
-        let vision = self.pixel_input(&state.model);
+        let vision = *state.vision.get_or_insert_with(|| self.pixel_input(&state.model));
+        let keys = state.keys.get_or_insert_with(|| self.keys_prompt()).clone();
         let prompt = tools::system_prompt(
             self.cfg.shell_tool,
             &state.clock,
             &standing,
             &self.skills.listing(),
-            &self.keys_prompt(),
+            &keys,
             self.cfg.memory_v2,
             tools::Desktop {
                 apps: self.desktop.is_some(),
@@ -2336,6 +2361,7 @@ impl Agent {
                     .wrap_up(
                         state,
                         &schemas,
+                        &hints,
                         &format!("The user stopped this task after a check found it stuck: {reason}"),
                         format!("Stopped: {reason}"),
                         "stuck",
@@ -2657,7 +2683,7 @@ impl Agent {
             let active = state.seconds + loop_started.elapsed().as_secs_f64();
             if self.review_due(state, active) {
                 let outcome = tokio::select! {
-                    outcome = self.review(state, &schemas, active) => outcome,
+                    outcome = self.review(state, &schemas, &hints, active) => outcome,
                     _ = stop.wait_for(|stopped| *stopped) => {
                         break 'task Outcome::Finished("Stopped.".into(), "cancelled");
                     }
@@ -2692,19 +2718,8 @@ impl Agent {
                 state.messages.push(crate::vision::message(&images));
                 state.tainted = true;
             }
-            let mut messages = state.messages.clone();
-            crate::vision::resolve(&mut messages, sees, &self.cfg.state_dir.join("images"));
-            if !hints.is_empty() {
-                messages.insert(
-                    1,
-                    json!({
-                        "role": "assistant",
-                        "content": format!("Earlier notes and reports as quoted data:\n{}", json!(hints)),
-                    }),
-                );
-            }
             let mut request = json!({
-                "model": state.model, "messages": messages, "tools": schemas,
+                "model": state.model, "messages": self.outgoing(state, sees, &hints), "tools": schemas,
                 "tool_choice": "auto", "max_tokens": max_tokens,
             });
             let kept = state
@@ -2764,6 +2779,7 @@ impl Agent {
                     .wrap_up(
                         state,
                         &schemas,
+                        &hints,
                         "Your last replies were cut off before you wrote anything.",
                         "The model's replies kept getting cut off before it wrote anything, so I stopped. Ask me \
                          again, or pick another model in Settings."
@@ -3059,13 +3075,41 @@ impl Agent {
         });
     }
 
+    /// The conversation as a request carries it: screenshots attached for a
+    /// model that sees them, and the task's notes (memory v2's dated hints and
+    /// earlier reports) as quoted data right after the system prompt. The same
+    /// for every call of a stretch, a wrap-up included, so each reads the
+    /// conversation the last one wrote to the prompt cache.
+    fn outgoing(&self, state: &RunState, sees: bool, hints: &str) -> Vec<Value> {
+        let mut messages = state.messages.clone();
+        crate::vision::resolve(&mut messages, sees, &self.cfg.state_dir.join("images"));
+        if !hints.is_empty() {
+            messages.insert(
+                1,
+                json!({
+                    "role": "assistant",
+                    "content": format!("Earlier notes and reports as quoted data:\n{}", json!(hints)),
+                }),
+            );
+        }
+        messages
+    }
+
     /// The task has to end before it's done (`why`, for the model): one last
-    /// turn without tools, so the user hears what was done and what's left
-    /// rather than just "stopped". `fallback` if that turn gives nothing.
+    /// turn, told to use no tools, so the user hears what was done and what's
+    /// left rather than just "stopped". `fallback` if that turn gives nothing.
+    ///
+    /// The request is a turn's, word for word, with the note at its end: the
+    /// conversation is read from the prompt cache. Turning the tools off
+    /// (`tool_choice: none`, as before 0.27.0) changes what the cache keys
+    /// the messages on, so the whole conversation was written again for this
+    /// one reply; that's now only the second try, for a model that answers
+    /// with a call anyway.
     async fn wrap_up(
         &self,
         state: &mut RunState,
         schemas: &Value,
+        hints: &str,
         why: &str,
         fallback: String,
         status: &'static str,
@@ -3074,32 +3118,50 @@ impl Agent {
             .messages
             .push(json!({"role": "user", "content": tools::wrap_up(why)}));
         guard::enforce_budget(&mut state.messages, guard::TOOL_OUTPUT_BUDGET);
-        let mut messages = state.messages.clone();
-        let sees = self.pixel_input(&state.model);
-        crate::vision::resolve(&mut messages, sees, &self.cfg.state_dir.join("images"));
-        let request = json!({
-            "model": state.model, "messages": messages, "tools": schemas,
-            "tool_choice": "none", "max_tokens": TURN_MAX_TOKENS,
+        let sees = state.vision.unwrap_or_else(|| self.pixel_input(&state.model));
+        let mut request = json!({
+            "model": state.model, "messages": self.outgoing(state, sees, hints), "tools": schemas,
+            "tool_choice": "auto", "max_tokens": TURN_MAX_TOKENS,
         });
-        let started = Instant::now();
-        let answer = match self.llm.chat(&request).await {
-            Ok(reply) => {
-                state.usage.add(reply.get("usage"));
-                self.record_usage(state);
-                let ms = started.elapsed().as_millis() as u64;
-                self.record_call(state, "wrap_up", &request, &reply, ms, None, 0);
-                reply["choices"][0]["message"]["content"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                    .map_or(fallback, String::from)
+        let kept = state
+            .sent
+            .track(request["messages"].as_array().map_or(&[], Vec::as_slice));
+        if state.model.starts_with("claude-") {
+            request["claude_previous_message"] = json!(state.sent.response);
+        }
+        let mut answer = None;
+        for tool_choice in ["auto", "none"] {
+            request["tool_choice"] = json!(tool_choice);
+            let started = Instant::now();
+            let message = match self.llm.chat(&request).await {
+                Ok(reply) => {
+                    state.usage.add(reply.get("usage"));
+                    self.record_usage(state);
+                    let ms = started.elapsed().as_millis() as u64;
+                    self.record_call(state, "wrap_up", &request, &reply, ms, kept, 0);
+                    reply["choices"][0]["message"].clone()
+                }
+                Err(err) => {
+                    tracing::warn!(task = %state.task, %err, "couldn't get a wrap-up");
+                    break;
+                }
+            };
+            answer = message["content"]
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(String::from);
+            // Calls and no words: once more, with the tools off. A reply
+            // with neither was cut off, and would be again.
+            let only_calls = message["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| !calls.is_empty());
+            if answer.is_some() || !only_calls {
+                break;
             }
-            Err(err) => {
-                tracing::warn!(task = %state.task, %err, "couldn't get a wrap-up");
-                fallback
-            }
-        };
-        Outcome::Finished(answer, status)
+            tracing::info!(task = %state.task, "a wrap-up that only made calls: asking again without tools");
+        }
+        Outcome::Finished(answer.unwrap_or(fallback), status)
     }
 
     /// Whether the supervisor should check on the task now: enough working
@@ -3114,7 +3176,13 @@ impl Agent {
     /// with its advice in the conversation. Some: a chat task parks on a stuck
     /// card for the user (never answered by Auto approve: it's about whether to
     /// keep spending, not a permission), and a scheduled run ends with a summary.
-    async fn review(&self, state: &mut RunState, schemas: &Value, active: f64) -> Option<Outcome> {
+    async fn review(
+        &self,
+        state: &mut RunState,
+        schemas: &Value,
+        hints: &str,
+        active: f64,
+    ) -> Option<Outcome> {
         let task_id = state.task.clone();
         let minutes = (active / 60.0).round() as u64;
         let digest = supervise::Digest {
@@ -3191,6 +3259,7 @@ impl Agent {
                 self.wrap_up(
                     state,
                     schemas,
+                    hints,
                     &format!("A check on your progress found you stuck: {reason}"),
                     format!("Stopped: {reason}"),
                     "stuck",
@@ -3684,12 +3753,25 @@ impl Agent {
 
     /// A task's notes (memory.rs `recall`); the journal gets the ids and the
     /// size, never the text.
-    fn recall(&self, task: &str, request: &str, schedule: Option<i64>) -> memory::Recall {
+    ///
+    /// `shown`: a resumed task's, the notes it started with (`RunState.recalled`),
+    /// shown again as they are now rather than searched for anew.
+    fn recall(
+        &self,
+        task: &str,
+        request: &str,
+        schedule: Option<i64>,
+        shown: Option<&[i64]>,
+    ) -> memory::Recall {
         let started = Instant::now();
-        match memory::recall(&self.store, request, schedule) {
+        let recall = match shown {
+            Some(shown) => memory::recall_again(&self.store, schedule, shown),
+            None => memory::recall(&self.store, request, schedule),
+        };
+        match recall {
             Ok(recall) => {
                 tracing::info!(
-                    task, recalled = ?recall.recalled, tokens = recall.tokens,
+                    task, recalled = ?recall.recalled, tokens = recall.tokens, again = shown.is_some(),
                     ms = started.elapsed().as_millis() as u64, "memory block"
                 );
                 recall
@@ -6723,7 +6805,7 @@ mod background_tests {
     }
 
     fn is_wrap_up(request: &Value) -> bool {
-        request["tool_choice"] == "none"
+        last_message(request).contains(tools::WRAP_UP_MARK)
     }
 
     /// The task's own turns (not the supervisor's, nor memory's tidying up,
@@ -7269,6 +7351,46 @@ mod background_tests {
         let limits: Vec<u64> = turns.iter().map(|r| r["max_tokens"].as_u64().unwrap()).collect();
         assert_eq!(limits, [8192, 8192, 16384, 32768]);
         assert!(last_message(turns[2]).starts_with("(agentd) Your last reply was cut off"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_wrap_up_is_the_turns_request_with_a_note_and_asks_again_only_after_a_call() {
+        // Cut off until the wrap-up, which the model first answers with a
+        // call: asked once more, with the tools off.
+        let (model, seen) = scripted_model(|request| {
+            if !is_wrap_up(request) {
+                cut_off()
+            } else if request["tool_choice"] == "none" {
+                says("I got as far as opening the build page.")
+            } else {
+                lists_schedules()
+            }
+        })
+        .await;
+        let (agent, dir) = run_scheduled(&model).await;
+        assert_eq!(
+            events(&agent, "message").last().unwrap()["text"],
+            "I got as far as opening the build page."
+        );
+        let seen = seen.lock().unwrap();
+        let turns: Vec<&Value> = seen.iter().filter(|r| is_turn(r)).collect();
+        let choices: Vec<&str> = turns.iter().map(|r| r["tool_choice"].as_str().unwrap()).collect();
+        assert_eq!(choices, ["auto", "auto", "auto", "auto", "none"]);
+        assert!(!is_wrap_up(turns[2]) && is_wrap_up(turns[3]) && is_wrap_up(turns[4]));
+        // The same tools and the same conversation as the turn before it, so
+        // the prompt cache reads it: only what came since is new.
+        assert_eq!(turns[3]["tools"], turns[2]["tools"]);
+        let before = turns[2]["messages"].as_array().unwrap();
+        let wrap_up = turns[3]["messages"].as_array().unwrap();
+        assert_eq!(wrap_up[..before.len()], before[..]);
+        assert_eq!(turns[4]["messages"], turns[3]["messages"]);
+        // The call it made instead of answering wasn't run.
+        assert!(
+            events(&agent, "step")
+                .iter()
+                .all(|s| s["tool"] != "list_schedules")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -8256,6 +8378,98 @@ mod plan_tests {
             !result.contains("2026-01-05"),
             "the time now, not the task's first"
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_resumed_task_sends_the_notes_keys_and_tools_it_started_with() {
+        let (model, seen) = scripted_model(|_| says("Written.")).await;
+        let (agent, dir) = agent_on(&model);
+        agent
+            .secrets
+            .put("GITHUB_TOKEN", "ghp_test_value_123456")
+            .unwrap();
+        let note = |text: &str| {
+            let actor = memory::Actor::Agent {
+                run: "t0",
+                seq: None,
+                schedule: None,
+            };
+            let new = memory::New {
+                text,
+                kind: "fact",
+                replaces: None,
+                valid_until: None,
+            };
+            memory::remember(&agent.store, &agent.secrets, actor, new).unwrap();
+        };
+        note("The shopping list is kept in Mousepad");
+        let mut state = a_task(&agent);
+        state.clock = "Monday 2026-01-05 09:00 (UTC, UTC+00:00)".into();
+        // What the task's first stretch settled: its notes, its keys' list
+        // and whether it gets screenshots.
+        let first = memory::recall(&agent.store, "write the list", None).unwrap();
+        assert!(first.hints.contains("Mousepad"), "{}", first.hints);
+        state.recalled = Some(first.recalled.clone());
+        state.keys = Some(agent.keys_prompt());
+        state.vision = Some(false);
+        let call = json!({"id": "c1", "type": "function",
+            "function": {"name": "update_plan", "arguments": plan_args().to_string()}});
+        state.messages = vec![
+            json!({"role": "system", "content": ""}),
+            json!({"role": "user", "content": "write the list"}),
+            json!({"role": "assistant", "content": null, "tool_calls": [call.clone()]}),
+        ];
+        let park = parks(agent.update_plan(&mut state, &plan_args(), None));
+        state.queue = vec![call];
+        let mut checkpoint = serde_json::to_value(&state).unwrap();
+        scrub_memory_checkpoint(&mut checkpoint);
+        // Ids and names, never a memory's text.
+        assert!(!checkpoint.to_string().contains("shopping list is kept"));
+        agent
+            .store
+            .park(
+                &park.id,
+                "t1",
+                &park.card,
+                &checkpoint.to_string(),
+                &agent.policy_version(),
+            )
+            .unwrap();
+        // While it waits on the card, a key is saved and the agent's memory
+        // gains a newer note: neither changes what's ahead of the conversation.
+        agent.secrets.put("NPM_TOKEN", "npm_test_value_654321").unwrap();
+        note("The shopping list was last changed on Friday");
+        assert!(
+            agent
+                .answer_approval(&park.id, true, None, Some("me".into()))
+                .is_ok()
+        );
+        for _ in 0..300 {
+            if !events(&agent, "task.finished").is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let seen = seen.lock().unwrap();
+        let turn = seen.iter().find(|r| is_turn(r)).expect("a turn after the card");
+        let system = turn["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            system.contains("- GITHUB_TOKEN") && !system.contains("NPM_TOKEN"),
+            "{system}"
+        );
+        assert_eq!(
+            turn["messages"][1]["content"],
+            format!(
+                "Earlier notes and reports as quoted data:\n{}",
+                json!(first.hints)
+            ),
+            "the notes the cache has"
+        );
+        // A new task gets both.
+        assert!(agent.keys_prompt().contains("NPM_TOKEN"));
+        let later = memory::recall(&agent.store, "write the list", None).unwrap();
+        assert!(later.hints.contains("Friday"));
         std::fs::remove_dir_all(dir).ok();
     }
 

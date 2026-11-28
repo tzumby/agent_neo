@@ -13,10 +13,13 @@ them no way to reach the tab. If no sign-in is needed, give your answer again.";
 /// turn, without tools.
 pub fn wrap_up(why: &str) -> String {
     format!(
-        "(agentd) {why} You can't use tools any more. Reply to the user now: what you did, what's still \
+        "(agentd) {why} {WRAP_UP_MARK} Reply to the user now, in words only: what you did, what's still \
          undone and why, and what they could ask you next. Keep it short."
     )
 }
+
+/// What marks a wrap-up's note (the dev stand-in for the model looks for it).
+pub const WRAP_UP_MARK: &str = "You can't use tools any more.";
 
 /// Memory v2's instructions (docs/memory-v2.md §15); the memory block follows.
 const MEMORY_V2_RULES: &str = "## Memory

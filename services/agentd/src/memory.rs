@@ -1164,6 +1164,36 @@ impl Recall {
 /// Pending, deleted, superseded and expired memories are never shown. The
 /// recall of each fact and work-log entry shown is recorded.
 pub fn recall(store: &crate::store::Store, request: &str, schedule: Option<i64>) -> Result<Recall> {
+    build(store, request, schedule, None)
+}
+
+/// A task's notes again, when it resumes after a card: the same facts and
+/// work-log entries (`shown`, a `Recall::recalled`) in the same order, as
+/// they are now (one forgotten or expired meanwhile is gone, an edited one
+/// has its new text), rather than a new search. With nothing changed the
+/// block is the same text as before, so the model's prompt cache still holds
+/// the conversation behind it; a new search could pick other notes (one the
+/// task itself saved, say) and the whole conversation would be written
+/// again. The user's rules and preferences are read fresh either way. Their
+/// recall was recorded when the task started, not again.
+pub fn recall_again(store: &crate::store::Store, schedule: Option<i64>, shown: &[i64]) -> Result<Recall> {
+    build(store, "", schedule, Some(shown))
+}
+
+/// The memories a task's notes are picked from.
+enum Candidates {
+    /// A new task: full-text matches with their bm25, then the most recent.
+    Fresh(Vec<(Item, f64)>, Vec<Item>),
+    /// A resumed task: the ones it was shown, in that order.
+    Shown(Vec<Item>),
+}
+
+fn build(
+    store: &crate::store::Store,
+    request: &str,
+    schedule: Option<i64>,
+    pinned: Option<&[i64]>,
+) -> Result<Recall> {
     let now = unix_now();
     let half_life = half_life_days(store);
     let (rules, reports, candidates, schedule_names) = store.read(|conn| {
@@ -1189,28 +1219,42 @@ pub fn recall(store: &crate::store::Store, request: &str, schedule: Option<i64>)
             }
             None => Vec::new(),
         };
-        let matched = fts_candidates(conn, request, &[], CANDIDATES, true)?;
-        // Fewer matches than notes: the most recent facts and work-log entries
-        // fill the rest, after the matches. Full text misses a paraphrase
-        // ("works at Acme" against "started a new job at Globex"), and a
-        // recent fact is the likeliest to correct an older one.
-        let recent: Vec<Item> = if matched.len() < RECALLED {
+        let candidates = if let Some(pinned) = pinned {
+            let ids = pinned.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
             let mut stmt = conn.prepare(&format!(
                 "SELECT {ITEM_COLUMNS} FROM memory WHERE agent = ?1 AND status = 'active'
                    AND (kind NOT IN ('rule', 'preference') OR trust != 'user_stated')
-                   AND (valid_until IS NULL OR valid_until > ?2)
-                 ORDER BY COALESCE(updated, 0) DESC, id DESC LIMIT ?3"
+                   AND (valid_until IS NULL OR valid_until > ?2) AND id IN ({ids})"
             ))?;
-            stmt.query_map(params![AGENT, now, CANDIDATES], Item::from_row)?
-                .filter(|row| {
-                    row.as_ref()
-                        .map_or(true, |item| matched.iter().all(|(m, _)| m.id != item.id))
-                })
-                .collect::<rusqlite::Result<_>>()?
+            let mut items: Vec<Item> = stmt
+                .query_map(params![AGENT, now], Item::from_row)?
+                .collect::<rusqlite::Result<_>>()?;
+            items.sort_by_key(|item| pinned.iter().position(|id| *id == item.id));
+            Candidates::Shown(items)
         } else {
-            Vec::new()
+            let matched = fts_candidates(conn, request, &[], CANDIDATES, true)?;
+            // Fewer matches than notes: the most recent facts and work-log entries
+            // fill the rest, after the matches. Full text misses a paraphrase
+            // ("works at Acme" against "started a new job at Globex"), and a
+            // recent fact is the likeliest to correct an older one.
+            let recent: Vec<Item> = if matched.len() < RECALLED {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {ITEM_COLUMNS} FROM memory WHERE agent = ?1 AND status = 'active'
+                       AND (kind NOT IN ('rule', 'preference') OR trust != 'user_stated')
+                       AND (valid_until IS NULL OR valid_until > ?2)
+                     ORDER BY COALESCE(updated, 0) DESC, id DESC LIMIT ?3"
+                ))?;
+                stmt.query_map(params![AGENT, now, CANDIDATES], Item::from_row)?
+                    .filter(|row| {
+                        row.as_ref()
+                            .map_or(true, |item| matched.iter().all(|(m, _)| m.id != item.id))
+                    })
+                    .collect::<rusqlite::Result<_>>()?
+            } else {
+                Vec::new()
+            };
+            Candidates::Fresh(matched, recent)
         };
-        let candidates = (matched, recent);
         let mut stmt = conn.prepare("SELECT id, name FROM schedules")?;
         let names: Vec<(i64, String)> = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -1266,18 +1310,23 @@ pub fn recall(store: &crate::store::Store, request: &str, schedule: Option<i64>)
     let mut notes = String::new();
     let mut recalled = Vec::new();
     let (mut used, mut shown) = (0, 0);
-    let (matched, recent) = candidates;
-    let matched = rank(
-        matched.into_iter().map(|(item, b)| (item, Some(b))).collect(),
-        half_life,
-        now,
-    );
-    let recent = rank(
-        recent.into_iter().map(|item| (item, None)).collect(),
-        half_life,
-        now,
-    );
-    for (item, _) in matched.into_iter().chain(recent) {
+    let ordered: Vec<Item> = match candidates {
+        Candidates::Shown(items) => items,
+        Candidates::Fresh(matched, recent) => {
+            let matched = rank(
+                matched.into_iter().map(|(item, b)| (item, Some(b))).collect(),
+                half_life,
+                now,
+            );
+            let recent = rank(
+                recent.into_iter().map(|item| (item, None)).collect(),
+                half_life,
+                now,
+            );
+            matched.into_iter().chain(recent).map(|(item, _)| item).collect()
+        }
+    };
+    for item in ordered {
         if shown == RECALLED {
             break;
         }
@@ -1300,7 +1349,7 @@ pub fn recall(store: &crate::store::Store, request: &str, schedule: Option<i64>)
         text.push_str("## Things you remember (dated hints; the live page wins)\n");
         text.push_str(&notes);
     }
-    if !recalled.is_empty() {
+    if !recalled.is_empty() && pinned.is_none() {
         let ids = recalled.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
         store.read(|conn| {
             conn.execute(
@@ -1857,6 +1906,67 @@ mod tests {
             .map(|(m, _)| m.id)
             .collect();
         assert_eq!(found[0], router);
+    }
+
+    #[test]
+    fn a_resumed_task_gets_the_notes_it_started_with() {
+        let (store, _keys, _dir) = setup();
+        seed(&store, "Reply in English", "rule", "user_stated", 5, 0.9);
+        let router = seed(
+            &store,
+            "The Wi-Fi router is in the hallway closet",
+            "fact",
+            "user_stated",
+            2,
+            0.5,
+        );
+        let admin = seed(
+            &store,
+            "The router admin page is at 192.168.1.1",
+            "fact",
+            "agent_inferred",
+            2,
+            0.5,
+        );
+        let first = recall(&store, "Where is my wifi router?", None).unwrap();
+        assert_eq!(first.recalled, vec![router, admin], "{}", first.block());
+        // While the task waits on a card it saves a note of its own, the
+        // newest there is: a new search would show it too.
+        let saved = seed(&store, "The user's ISP is Bell", "fact", "agent_inferred", 0, 0.5);
+        let searched = recall(&store, "Where is my wifi router?", None).unwrap();
+        assert!(searched.recalled.contains(&saved) && searched.hints != first.hints);
+        // The resume: the same notes, the same text, and no recall counted again.
+        let again = recall_again(&store, None, &first.recalled).unwrap();
+        assert_eq!(again.hints, first.hints);
+        assert_eq!(again.standing, first.standing);
+        assert_eq!(again.recalled, first.recalled);
+        let count = |id: i64| -> i64 {
+            store
+                .read(|conn| {
+                    Ok(
+                        conn.query_row("SELECT recall_count FROM memory WHERE id = ?1", [id], |r| {
+                            r.get(0)
+                        })?,
+                    )
+                })
+                .unwrap()
+        };
+        assert_eq!((count(router), count(saved)), (2, 1));
+        // A note forgotten meanwhile is gone from them, and a rule added is there.
+        forget(&store, user(), admin).unwrap();
+        seed(
+            &store,
+            "Never book flights before 9am",
+            "rule",
+            "user_stated",
+            0,
+            0.9,
+        );
+        let later = recall_again(&store, None, &first.recalled).unwrap();
+        assert_eq!(later.recalled, vec![router]);
+        assert!(!later.hints.contains("192.168.1.1") && later.standing.contains("Never book flights"));
+        // A task that was shown none still gets none.
+        assert!(recall_again(&store, None, &[]).unwrap().hints.is_empty());
     }
 
     #[test]

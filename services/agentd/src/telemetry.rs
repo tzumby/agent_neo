@@ -179,13 +179,16 @@ pub fn cache_miss(diagnostics: &Value) -> Option<(String, Option<i64>)> {
 /// `input_transformations`, which Opus 5.5's requests ask for): each is
 /// reasoning it can no longer read, and the prompt cache is written again
 /// from the first one. A block another model wrote (after a fallback) isn't
-/// agentd's doing and isn't counted. None when the response has no such list.
+/// agentd's doing and isn't counted; nor is an entry of a kind this doesn't
+/// know, which the API may add. None when the response has no such list.
 pub fn thinking_dropped(transformations: &Value) -> Option<usize> {
     let entries = transformations.as_array()?;
     Some(
         entries
             .iter()
-            .filter(|entry| entry["reason"] == "prefix_binding_mismatch")
+            .filter(|entry| {
+                entry["type"] == "thinking_dropped" && entry["reason"] == "prefix_binding_mismatch"
+            })
             .count(),
     )
 }
@@ -319,9 +322,11 @@ mod tests {
     fn dropped_thinking_counts_only_what_agentds_edits_cost() {
         let list = json!([
             {"type": "thinking_dropped", "path": "messages.1.content.0", "reason": "prefix_binding_mismatch"},
+            // Let through as it was (a request that doesn't ask for drops): not lost.
             {"type": "thinking_mismatch_allowed", "path": "messages.3.content.0", "reason": "prefix_binding_mismatch"},
             // After a fallback: another model's block, which this one can't read.
             {"type": "thinking_dropped", "path": "messages.5.content.0", "reason": "model_binding_mismatch"},
+            {"type": "thinking_dropped", "path": "messages.7.content.0", "reason": "prefix_binding_mismatch"},
         ]);
         assert_eq!(thinking_dropped(&list), Some(2));
         assert_eq!(thinking_dropped(&json!([])), Some(0));

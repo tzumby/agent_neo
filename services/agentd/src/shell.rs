@@ -54,6 +54,8 @@ pub struct ShellOutput {
     /// The user pressed Stop while it ran.
     pub stopped: bool,
     pub text: String,
+    /// Bytes of a long output that aren't in `text` (`Captured::cut`).
+    omitted: usize,
     limit_secs: u64,
 }
 
@@ -82,10 +84,14 @@ impl ShellOutput {
         }
         let start: String = self.text.chars().take(MODEL_HEAD_CHARS).collect();
         let end: String = self.text.chars().skip(count - MODEL_TAIL_CHARS).collect();
+        // What `text` itself left out of a larger output is in the part
+        // dropped here, with its own note: counted, or megabytes would read
+        // as a few thousand characters.
+        let left_out = count - MODEL_HEAD_CHARS - MODEL_TAIL_CHARS + self.omitted;
+        let about = if self.omitted > 0 { "about " } else { "" };
         format!(
-            "exit code {code}{note}\n{start}\n[… {} characters left out here; to see them, run it again \
-             through grep, head or tail …]\n{end}",
-            count - MODEL_HEAD_CHARS - MODEL_TAIL_CHARS
+            "exit code {code}{note}\n{start}\n[… {about}{left_out} characters left out here; to see them, run it \
+             again through grep, head or tail …]\n{end}"
         )
     }
 
@@ -146,26 +152,31 @@ impl Captured {
         self.tail.extend(&chunk[overflow - removed..]);
     }
 
+    #[cfg(test)]
+    fn text(self, values: &[(String, String)]) -> String {
+        self.cut(values).0
+    }
+
     /// The output with `values` (name, value; longest first) redacted, cut to
-    /// about OUTPUT_HEAD bytes from the start and OUTPUT_TAIL from the end.
-    /// Values are found before cutting, and a cut inside one moves to its edge,
-    /// so no part of a value is left at a cut. The margins make sure a value
-    /// that runs past the captured bytes lies beyond the cuts.
-    fn text(mut self, values: &[(String, String)]) -> String {
+    /// about OUTPUT_HEAD bytes from the start and OUTPUT_TAIL from the end,
+    /// and how many bytes the cut left out. Values are found before cutting,
+    /// and a cut inside one moves to its edge, so no part of a value is left
+    /// at a cut. The margins make sure a value that runs past the captured
+    /// bytes lies beyond the cuts.
+    fn cut(mut self, values: &[(String, String)]) -> (String, usize) {
         if self.omitted == 0 {
             self.head.extend(self.tail);
             let all = String::from_utf8_lossy(&self.head);
             if all.len() <= OUTPUT_HEAD + OUTPUT_TAIL {
-                return redact(&all, values);
+                return (redact(&all, values), 0);
             }
             let spans = spans(&all, values);
             let head_end = head_cut(&all, OUTPUT_HEAD, &spans);
             let tail_start = tail_cut(&all, all.len() - OUTPUT_TAIL, &spans).max(head_end);
-            return cut_text(
-                &all[..head_end],
-                tail_start - head_end,
-                &all[tail_start..],
-                values,
+            let omitted = tail_start - head_end;
+            return (
+                cut_text(&all[..head_end], omitted, &all[tail_start..], values),
+                omitted,
             );
         }
         let head = String::from_utf8_lossy(&self.head);
@@ -177,7 +188,10 @@ impl Captured {
             &spans(&tail, values),
         );
         let omitted = head.len() - head_end + self.omitted + tail_start;
-        cut_text(&head[..head_end], omitted, &tail[tail_start..], values)
+        (
+            cut_text(&head[..head_end], omitted, &tail[tail_start..], values),
+            omitted,
+        )
     }
 }
 
@@ -369,6 +383,7 @@ impl Shell {
                 timed_out: !stopped,
                 stopped,
                 text: String::new(),
+                omitted: 0,
                 limit_secs: timeout_secs,
             });
         };
@@ -383,14 +398,16 @@ impl Shell {
             .collect();
         values.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.1.cmp(&b.1)));
         values.dedup_by(|a, b| a.1 == b.1);
-        let mut text = stdout.text(&values);
-        text.push_str(&stderr.text(&values));
+        let (mut text, stdout_omitted) = stdout.cut(&values);
+        let (stderr, stderr_omitted) = stderr.cut(&values);
+        text.push_str(&stderr);
         let text = text.trim().to_string();
         Ok(ShellOutput {
             code: status.code(),
             timed_out: !local && started.elapsed() >= Duration::from_secs(timeout_secs),
             stopped: false,
             text,
+            omitted: stdout_omitted + stderr_omitted,
             limit_secs: timeout_secs,
         })
     }
@@ -485,6 +502,7 @@ mod tests {
             timed_out: false,
             stopped: false,
             text: "abcdef".into(),
+            omitted: 0,
             limit_secs: 1,
         };
         assert_eq!(out.tail(10), "abcdef");
@@ -498,6 +516,7 @@ mod tests {
             timed_out: false,
             stopped: false,
             text,
+            omitted: 0,
             limit_secs: 1,
         };
         // A short one whole.
@@ -519,6 +538,29 @@ mod tests {
             "{seen}"
         );
         assert!(seen.chars().count() < MODEL_HEAD_CHARS + MODEL_TAIL_CHARS + 200);
+        // Megabytes of it: what wasn't kept while it ran is counted too, since
+        // the note that says so is in the part left out here.
+        let mut build = Captured::default();
+        let line = "warning: unused variable\n".as_bytes();
+        (0..100_000).for_each(|_| build.push(line));
+        let printed = 100_000 * line.len();
+        let (text, omitted) = build.cut(&[]);
+        let (head, tail) = text
+            .split_once(&format!("\n[{omitted} output bytes omitted]\n"))
+            .expect("the cut's own note");
+        assert_eq!(head.len() + tail.len() + omitted, printed);
+        let seen = ShellOutput {
+            omitted,
+            ..output(text.clone())
+        }
+        .for_model();
+        assert!(!seen.contains("output bytes omitted"), "{seen}");
+        let left_out = text.chars().count() - MODEL_HEAD_CHARS - MODEL_TAIL_CHARS + omitted;
+        assert!(left_out > printed - 9000 && left_out < printed, "{left_out}");
+        assert!(
+            seen.contains(&format!("[… about {left_out} characters left out here")),
+            "{seen}"
+        );
     }
 
     /// Feeds `bytes` in pipe-sized chunks, as `capture` does.

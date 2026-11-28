@@ -9,6 +9,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// What a request is made of, in characters (a rough guide to its tokens:
@@ -98,10 +99,12 @@ fn assistant_len(message: &Value) -> usize {
 
 /// The task's previous request, for the next one: a hash of each message,
 /// and Claude's response id (the API's cache diagnostics compare against
-/// it). Not kept across a restart: the first request after one has none.
-#[derive(Clone, Debug, Default)]
+/// it). Saved with a parked task, so the call after a card has both.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Sent {
+    #[serde(default)]
     hashes: Vec<u64>,
+    #[serde(default)]
     pub response: Option<String>,
 }
 

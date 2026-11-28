@@ -96,15 +96,20 @@ pub fn request(body: &Value) -> Value {
         "cache_control": {"type": "ephemeral"},
     });
     // And the tools and system prompt on their own, which stay the same for
-    // a stretch of the task: when agentd changes an older message (old tool
-    // output cut, guard.rs), the turn's breakpoint finds no entry to read
-    // within its 20-block lookback, and without this one the whole prompt
-    // would be written again.
+    // the task: when agentd changes an older message (old tool output cut,
+    // guard.rs), the turn's breakpoint finds no entry to read within its
+    // 20-block lookback, and without these the whole prompt would be written
+    // again. Two of them: the tools and the rules every task shares, which
+    // the next task reads (if it starts within the cache's 5 minutes), then
+    // this task's time and memories.
     if !system.is_empty() {
-        out["system"] = json!([{
-            "type": "text", "text": system.join("\n\n"),
-            "cache_control": {"type": "ephemeral"},
-        }]);
+        let text = system.join("\n\n");
+        let block =
+            |text: &str| json!({"type": "text", "text": text, "cache_control": {"type": "ephemeral"}});
+        out["system"] = match text.find(crate::tools::TASK_PART) {
+            Some(at) if at > 0 => json!([block(&text[..at]), block(text[at..].trim_start())]),
+            _ => json!([block(&text)]),
+        };
     }
     // Agentic work, at the effort Anthropic suggests for it (Opus 5.5's
     // default is a level lower).
@@ -367,6 +372,29 @@ mod tests {
 
     fn call(id: &str, name: &str, args: &str) -> Value {
         json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}})
+    }
+
+    #[test]
+    fn the_rules_every_task_shares_are_cached_apart_from_the_tasks_own() {
+        let system = format!(
+            "You are an assistant.{}Monday 09:00 for the user.\n\n- #1 Reply in English",
+            crate::tools::TASK_PART
+        );
+        let out = request(&json!({"model": "claude-opus-5-5", "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": "hi"},
+        ]}));
+        let cached = json!({"type": "ephemeral"});
+        assert_eq!(
+            out["system"],
+            json!([
+                {"type": "text", "text": "You are an assistant.", "cache_control": cached},
+                {"type": "text", "text": "It's now Monday 09:00 for the user.\n\n- #1 Reply in English",
+                 "cache_control": cached},
+            ])
+        );
+        // With the turn's own, three breakpoints of the four allowed.
+        assert_eq!(out["cache_control"], cached);
     }
 
     #[test]

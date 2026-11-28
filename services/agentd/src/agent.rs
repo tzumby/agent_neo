@@ -343,9 +343,15 @@ struct RunState {
     /// The conversation it belongs to (`main` for tasks from before them).
     #[serde(default = "main_session")]
     session: String,
-    /// The previous request, for telemetry (telemetry.rs); not saved.
-    #[serde(skip)]
+    /// The previous request, for telemetry (telemetry.rs): kept while
+    /// parked, so the call after a card is compared with the one before it.
+    #[serde(default)]
     sent: telemetry::Sent,
+    /// The time the system prompt gives: the task's first. A new time there
+    /// after a card would change the prompt ahead of the whole conversation,
+    /// and the cache would miss all of it; the call resumed on says it.
+    #[serde(default)]
+    clock: String,
 }
 
 fn main_session() -> String {
@@ -1936,6 +1942,7 @@ impl Agent {
             request: text,
             session,
             sent: telemetry::Sent::default(),
+            clock: String::new(),
         };
         if let Some(command) = memory_command {
             match self.apply_memory_command(&state.task, command, by.as_deref()) {
@@ -2247,8 +2254,16 @@ impl Agent {
     async fn run_loop(&self, state: &mut RunState, mut answer: Option<Answer>) -> Result<Outcome> {
         // Working time: what the task had, plus this stretch (drive adds it on).
         let loop_started = Instant::now();
-        let now = self.user_clock().now();
         // The date and time as of now: a parked task may resume much later.
+        // The system prompt keeps the task's first (`clock`); a later one
+        // goes with the result of the call resumed on.
+        let now = self.user_clock().now();
+        let mut time_note = if state.clock.is_empty() {
+            state.clock = now.clone();
+            None
+        } else {
+            (state.clock != now).then(|| format!("\n\n(agentd: it's now {now} for the user.)"))
+        };
         let (standing, hints) = if self.cfg.memory_v2 {
             let request = state.memory_query.as_deref().unwrap_or(&state.request);
             let recall = self.recall(&state.task, request, state.schedule_id);
@@ -2260,7 +2275,7 @@ impl Agent {
         let vision = self.pixel_input(&state.model);
         let prompt = tools::system_prompt(
             self.cfg.shell_tool,
-            &now,
+            &state.clock,
             &standing,
             &self.skills.listing(),
             &self.keys_prompt(),
@@ -2305,9 +2320,10 @@ impl Agent {
             } else {
                 format!(" The check's advice: {advice}")
             };
+            let time = time_note.take().unwrap_or_default();
             state.messages.push(json!({"role": "user", "content": format!(
                 "(agentd) A check on your progress found you may be stuck ({reason}), and the user chose to \
-                 keep going.{advice}"
+                 keep going.{advice}{time}"
             )}));
             let (step, secs, messages) = (state.step, state.seconds, state.messages.len());
             state.review.checked(step, secs, messages);
@@ -2378,6 +2394,12 @@ impl Agent {
                         needs.describe()
                     ));
                 }
+                // The time now, after a card (the system prompt keeps the task's first).
+                let time = match resumed {
+                    Some(_) => time_note.take().unwrap_or_default(),
+                    None => String::new(),
+                };
+                edited_note.push_str(&time);
                 let step = state.step;
                 let name = call["function"]["name"].as_str().unwrap_or_default().to_string();
                 let raw = call["function"]["arguments"].as_str().unwrap_or("{}").to_string();
@@ -2487,6 +2509,7 @@ impl Agent {
                         },
                     };
                     state.queue.remove(0);
+                    let content = content + &time;
                     let outcome = telemetry::outcome(&content);
                     self.record_tool(state, &name, started, &outcome, content.len());
                     state
@@ -6347,7 +6370,7 @@ mod background_tests {
 
     use axum::response::IntoResponse;
 
-    fn agent_on(model: &str) -> (Arc<Agent>, std::path::PathBuf) {
+    pub(super) fn agent_on(model: &str) -> (Arc<Agent>, std::path::PathBuf) {
         let (agent, dir) = test_agent();
         let mut cfg = agent.cfg.clone();
         cfg.llm_url = model.to_string();
@@ -6593,7 +6616,7 @@ mod background_tests {
     /// A stand-in model that answers each request with `reply(request)`, and
     /// keeps every request. A message with no content and no calls comes back
     /// cut off (finish "length"), as when the thinking used up the reply.
-    async fn scripted_model(
+    pub(super) async fn scripted_model(
         reply: impl Fn(&Value) -> Value + Send + Sync + 'static,
     ) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -6638,13 +6661,13 @@ mod background_tests {
 
     /// The task's own turns (not the supervisor's, nor memory's tidying up,
     /// which may run after a task ends).
-    fn is_turn(request: &Value) -> bool {
+    pub(super) fn is_turn(request: &Value) -> bool {
         request["messages"][0]["content"]
             .as_str()
             .is_some_and(|c| c.starts_with("You are an assistant"))
     }
 
-    fn says(text: &str) -> Value {
+    pub(super) fn says(text: &str) -> Value {
         json!({"role": "assistant", "content": text})
     }
 
@@ -7503,6 +7526,7 @@ mod access_tests {
 
 #[cfg(test)]
 mod plan_tests {
+    use super::background_tests::{agent_on, is_turn, says, scripted_model};
     use super::*;
 
     fn a_task(agent: &Agent) -> RunState {
@@ -8100,6 +8124,71 @@ mod plan_tests {
         }
         assert_eq!(events(&agent, "task.finished")[0]["status"], "cancelled");
         assert_eq!(events(&agent, "message").last().unwrap()["text"], PLAN_DENIED);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_task_resumed_later_keeps_its_system_prompt_and_hears_the_time() {
+        let (model, seen) = scripted_model(|_| says("Written.")).await;
+        let (agent, dir) = agent_on(&model);
+        agent
+            .secrets
+            .put("GITHUB_TOKEN", "ghp_test_value_123456")
+            .unwrap();
+        let mut state = a_task(&agent);
+        // Started at another time, which its system prompt said before the card.
+        state.clock = "Monday 2026-01-05 09:00 (UTC, UTC+00:00)".into();
+        let call = json!({"id": "c1", "type": "function",
+            "function": {"name": "update_plan", "arguments": plan_args().to_string()}});
+        state.messages = vec![
+            json!({"role": "system", "content": ""}),
+            json!({"role": "user", "content": "write the list"}),
+            json!({"role": "assistant", "content": null, "tool_calls": [call.clone()]}),
+        ];
+        let park = parks(agent.update_plan(&mut state, &plan_args(), None));
+        state.queue = vec![call];
+        agent
+            .store
+            .park(
+                &park.id,
+                "t1",
+                &park.card,
+                &serde_json::to_string(&state).unwrap(),
+                &agent.policy_version(),
+            )
+            .unwrap();
+        assert!(
+            agent
+                .answer_approval(&park.id, true, None, Some("me".into()))
+                .is_ok()
+        );
+        for _ in 0..300 {
+            if !events(&agent, "task.finished").is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let seen = seen.lock().unwrap();
+        let turn = seen.iter().find(|r| is_turn(r)).expect("a turn after the card");
+        let system = turn["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            system.contains("It's now Monday 2026-01-05 09:00 (UTC, UTC+00:00) for the user."),
+            "the prompt the cache has"
+        );
+        let result = turn["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["tool_call_id"] == "c1")
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        assert!(result.starts_with("approved:"), "{result}");
+        assert!(result.ends_with(" for the user.)") && result.contains("\n\n(agentd: it's now "));
+        assert!(
+            !result.contains("2026-01-05"),
+            "the time now, not the task's first"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 

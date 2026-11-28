@@ -125,14 +125,14 @@ agentd-telemetry: ## Where the model tokens go, per task (DAYS=7); one task call
 EVAL_KEY_NAME = $(if $(filter anthropic,$(PROVIDER)),ANTHROPIC_API_KEY,TOGETHER_API_KEY)
 EVAL_KEY_PARAM = $(SSM_PREFIX)/llm/$(if $(filter anthropic,$(PROVIDER)),anthropic,together)_api_key
 
-agentd-evals: ## Evals on this machine against the model (cents per scenario): MEMORY_V2=on|off SCENARIO=name MODEL=id PROVIDER=together|bedrock|anthropic SET=KEY=VALUE
+agentd-evals: ## Evals on this machine against the model (cents per scenario): MEMORY_V2=on|off SCENARIO=name MODEL=id PROVIDER=together|bedrock|anthropic SET=KEY=VALUE KEEP=1
 	cd services/agentd && cargo build --quiet
 	$(if $(filter bedrock,$(PROVIDER)),,$(EVAL_KEY_NAME)="$${$(EVAL_KEY_NAME):-$$(aws ssm get-parameter --name $(EVAL_KEY_PARAM) \
 	  --with-decryption --query Parameter.Value --output text)}") \
 	  services/agentd/evals/run.py --agentd services/agentd/target/debug/agentd \
 	  --memory-v2 $(or $(MEMORY_V2),off) $(if $(SCENARIO),--scenario $(SCENARIO)) $(if $(MODEL),--model $(MODEL)) \
 	  $(if $(PROVIDER),--provider $(PROVIDER)) $(if $(BEDROCK_REGION),--region $(BEDROCK_REGION)) \
-	  $(foreach setting,$(SET),--set $(setting))
+	  $(foreach setting,$(SET),--set $(setting)) $(if $(KEEP),--keep)
 
 # --- tailnet-proxy and the web app -------------------------------------------
 

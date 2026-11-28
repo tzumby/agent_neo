@@ -270,8 +270,24 @@ class Desktop:
                 f"SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE({folded}, 0) FROM model_calls WHERE run = ?", (task,)
             ).fetchone() if columns else (0, 0)
             tools = [row[0] for row in db.execute("SELECT tool FROM tool_calls WHERE run = ?", (task,))] if columns else []
+            # Each of the task's own calls: what it sent, what the cache had of
+            # it, what came back, and the messages a checkpoint removed before it.
+            calls = [
+                {"step": row[0], "prompt": row[1], "read": row[2], "out": row[3], "folded": row[4] or 0,
+                 "cost": row[5] or 0.0, "tools": row[6]}
+                for row in db.execute(
+                    f"SELECT step, prompt_tokens, cache_read, output_tokens, {'folded' if 'folded' in columns else '0'},"
+                    " cost, tools FROM model_calls WHERE run = ? AND kind = 'turn' ORDER BY id", (task,))
+            ] if columns else []
+            # The start of each note the model saved (agentd's events keep 300 characters of a call).
+            notes = [
+                json.loads(row[0]).get("args", "")
+                for row in db.execute(
+                    "SELECT data FROM events WHERE kind = 'step' AND json_extract(data, '$.task') = ?"
+                    " AND json_extract(data, '$.tool') = 'save_progress' ORDER BY seq", (task,))
+            ]
         return {"task": task, "status": status, "steps": steps or 0, "cost": cost or 0.0, "answer": answer or "",
-                "prompt_tokens": prompt, "checkpoints": checkpoints, "tools": tools}
+                "prompt_tokens": prompt, "checkpoints": checkpoints, "tools": tools, "calls": calls, "notes": notes}
 
     def idle(self) -> bool:
         return not http(self.base, "GET", "/api/v1/status")["busy"]
@@ -765,6 +781,13 @@ def main():
             if task.get("checkpoints") or scenario.get("pages"):
                 print(f"     task {task['task']}: {task['steps']} steps, {task['prompt_tokens']} prompt tokens in all, "
                       f"{task['checkpoints']} checkpoint(s), ${task['cost']:.4f}")
+                for call in task.get("calls", []):
+                    after = f"  after a checkpoint ({call['folded']} messages)" if call["folded"] else ""
+                    print(f"       step {call['step']:>2}: prompt {call['prompt']:>6}, cached {call['read']:>6}, "
+                          f"out {call['out']:>5}, ${call['cost']:.4f}  {call['tools']}{after}")
+                for note in task.get("notes", []):
+                    print(f"       notes: {note}")
+                print(f"       answer: {task['answer'][:400]!r}")
         for problem in result["problems"]:
             print(f"     {problem}")
         if "kept" in result:

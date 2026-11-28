@@ -25,8 +25,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::watch;
 
-use crate::llm::truncate;
-
 pub struct Shell {
     /// Empty: run as agentd's own user, directly (local development only).
     pub run_as: String,
@@ -59,8 +57,16 @@ pub struct ShellOutput {
     limit_secs: u64,
 }
 
+/// What the model gets of a long output: this much of its start…
+const MODEL_HEAD_CHARS: usize = 3000;
+/// …and this much of its end, where a build's error, a test's summary and
+/// everything on stderr (which comes after stdout) are.
+const MODEL_TAIL_CHARS: usize = 5000;
+
 impl ShellOutput {
-    /// For the model: the exit code, then the start of the output.
+    /// For the model: the exit code, then the output, or the start and the
+    /// end of a long one. Only the start (before 0.27.0) left the model
+    /// running the command again through `tail` to see how it ended.
     pub fn for_model(&self) -> String {
         if self.stopped {
             return "stopped: the user stopped the task while this command ran".into();
@@ -70,7 +76,17 @@ impl ShellOutput {
         }
         let code = self.code.map_or("?".to_string(), |c| c.to_string());
         let note = if self.timed_out { " (timed out)" } else { "" };
-        format!("exit code {code}{note}\n{}", truncate(&self.text, 8000))
+        let count = self.text.chars().count();
+        if count <= MODEL_HEAD_CHARS + MODEL_TAIL_CHARS {
+            return format!("exit code {code}{note}\n{}", self.text);
+        }
+        let start: String = self.text.chars().take(MODEL_HEAD_CHARS).collect();
+        let end: String = self.text.chars().skip(count - MODEL_TAIL_CHARS).collect();
+        format!(
+            "exit code {code}{note}\n{start}\n[… {} characters left out here; to see them, run it again \
+             through grep, head or tail …]\n{end}",
+            count - MODEL_HEAD_CHARS - MODEL_TAIL_CHARS
+        )
     }
 
     /// For the app: the end of the output, which usually matters most.
@@ -473,6 +489,36 @@ mod tests {
         };
         assert_eq!(out.tail(10), "abcdef");
         assert_eq!(out.tail(2), "[4 earlier characters]\nef");
+    }
+
+    #[test]
+    fn the_model_gets_the_start_and_the_end_of_a_long_output() {
+        let output = |text: String| ShellOutput {
+            code: Some(1),
+            timed_out: false,
+            stopped: false,
+            text,
+            limit_secs: 1,
+        };
+        // A short one whole.
+        assert_eq!(
+            output("ok\nerror: nope".into()).for_model(),
+            "exit code 1\nok\nerror: nope"
+        );
+        // A long build log: its first lines, and the error at its end.
+        let log = format!(
+            "Compiling…\n{}error[E0308]: mismatched types",
+            "é noise\n".repeat(2000)
+        );
+        let seen = output(log.clone()).for_model();
+        assert!(seen.starts_with("exit code 1\nCompiling…\n"), "{seen}");
+        assert!(seen.ends_with("error[E0308]: mismatched types"), "{seen}");
+        let left_out = log.chars().count() - MODEL_HEAD_CHARS - MODEL_TAIL_CHARS;
+        assert!(
+            seen.contains(&format!("[… {left_out} characters left out here")),
+            "{seen}"
+        );
+        assert!(seen.chars().count() < MODEL_HEAD_CHARS + MODEL_TAIL_CHARS + 200);
     }
 
     /// Feeds `bytes` in pipe-sized chunks, as `capture` does.

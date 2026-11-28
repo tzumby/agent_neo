@@ -33,7 +33,7 @@ use crate::schedule;
 use crate::secrets::{self, Secrets};
 use crate::shell::{KeyFile, Route, Shell, split_sudo};
 use crate::skills::Skills;
-use crate::store::{Event, MAIN, Pending, QueuedRun, Schedule, SecretInfo, Store};
+use crate::store::{Event, HistoryEntry, MAIN, Pending, QueuedRun, Schedule, SecretInfo, Store};
 use crate::supervise::{self, Verdict};
 use crate::telemetry;
 use crate::tools;
@@ -44,6 +44,10 @@ mod apps;
 mod installs;
 
 const HISTORY_LIMIT: i64 = 20;
+/// And at most this much of it, in characters (about 11K tokens): past it,
+/// the oldest entries are left out. Every model call of a task reads its
+/// history again, so a few long reports would cost on each of them.
+const HISTORY_BUDGET_CHARS: usize = 40_000;
 /// Memories shown to the model at the start of each task (the latest ones).
 const MEMORY_LIMIT: i64 = 60;
 const SCHEDULE_PROMPT_MAX_CHARS: usize = 2000;
@@ -163,6 +167,24 @@ impl<'a> MemoryCommand<'a> {
 
 fn is_memory_tool(name: &str) -> bool {
     matches!(name, "remember" | "forget" | "search_memory")
+}
+
+/// The newest of a conversation's `history` (oldest first) that fit `budget`
+/// characters: whole entries only, never starting on an answer whose question
+/// was left out, and always the latest exchange, whatever its size.
+fn within_history_budget(mut history: Vec<HistoryEntry>, budget: usize) -> Vec<HistoryEntry> {
+    const LATEST: usize = 2;
+    let size = |entry: &HistoryEntry| entry.text.chars().count();
+    let mut total: usize = history.iter().map(size).sum();
+    let mut left_out = 0;
+    while history.len() - left_out > LATEST
+        && (total > budget || (left_out > 0 && history[left_out].role == "assistant"))
+    {
+        total -= size(&history[left_out]);
+        left_out += 1;
+    }
+    history.drain(..left_out);
+    history
 }
 
 /// A parked task's checkpoint keeps no memory text: memory lives in the memory
@@ -1819,7 +1841,10 @@ impl Agent {
         // chat task sees its own conversation only.
         let history = match scheduled {
             Some(_) => Vec::new(),
-            None => self.store.history_in(&session, HISTORY_LIMIT).unwrap_or_default(),
+            None => within_history_budget(
+                self.store.history_in(&session, HISTORY_LIMIT).unwrap_or_default(),
+                HISTORY_BUDGET_CHARS,
+            ),
         };
         let (for_history, for_model) = match &scheduled {
             Some(schedule) => (
@@ -6125,6 +6150,46 @@ mod tests {
         agent.acted("t1").unwrap();
         assert_eq!(acted(), Some(1));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_long_history_keeps_its_newest_entries_and_always_the_latest_exchange() {
+        let entry = |role: &str, chars: usize| HistoryEntry {
+            ts: String::new(),
+            role: role.into(),
+            text: "x".repeat(chars),
+        };
+        let roles = |history: &[HistoryEntry]| {
+            history
+                .iter()
+                .map(|h| format!("{}{}", &h.role[..1], h.text.len()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        // Under the budget: untouched.
+        let short = vec![entry("user", 10), entry("assistant", 500), entry("user", 20)];
+        assert_eq!(roles(&within_history_budget(short, 1000)), "u10 a500 u20");
+        // Over it: the oldest go, whole, and never a question without its answer's question.
+        let long = vec![
+            entry("user", 100),
+            entry("assistant", 600),
+            entry("user", 100),
+            entry("assistant", 300),
+            entry("user", 50),
+            entry("assistant", 200),
+        ];
+        assert_eq!(
+            roles(&within_history_budget(long.clone(), 700)),
+            "u100 a300 u50 a200"
+        );
+        // Dropping one entry would start on an answer: its question's answer goes too.
+        assert_eq!(
+            roles(&within_history_budget(long.clone(), 1300)),
+            "u100 a300 u50 a200"
+        );
+        // The latest exchange stays, whatever its size.
+        assert_eq!(roles(&within_history_budget(long, 10)), "u50 a200");
+        assert!(within_history_budget(Vec::new(), 10).is_empty());
     }
 
     #[test]

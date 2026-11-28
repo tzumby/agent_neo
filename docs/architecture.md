@@ -509,7 +509,7 @@ Everything lives under `/var/lib/agentd` (directory mode 0700, owner `agentd`). 
 | Table | Columns | Purpose |
 |---|---|---|
 | `events` | `seq` (autoincrement), `ts`, `kind`, `data` (JSON); v9: `session` (from `data.session`; null for a global event) | The append-only event log the web app streams and replays (§6.5) |
-| `history` | `id`, `ts`, `role`, `content`, `agent`; v9: `session` | What the model sees as each conversation: user messages and final answers only. The last 20 entries of its conversation go into each new task |
+| `history` | `id`, `ts`, `role`, `content`, `agent`; v9: `session` | What the model sees as each conversation: user messages and final answers only. The last 20 entries of its conversation go into each new task, or fewer when they pass 40,000 characters together (0.27.0: the oldest are left out, whole, never the latest exchange), since every model call of the task reads them again |
 | `sessions` | `id` (`main`, or 12 hex), `agent`, `title`, `created`, `updated` (unix seconds: its last message, queued message, title change or creation), `archived`, `deleted` (when; the row stays so its runs keep their title), `tab_target` (its own browser window's tab; `main`'s is the setting) | The conversations (§6.6) |
 | `chat_queue` | `id` (12 hex), `session`, `text` (as sent: raw), `by_user`, `created`, `tab_target` (a queued "I'm done"'s kept window) | Messages accepted but not started yet, started in `rowid` order (§6.6). They outlive restarts |
 | `settings` | `key`, `value` | `model`, `allow_actions`, `auto_approve`, `tab_target` (`main`'s tab), `vapid_pkcs8` (the notifications key, §6.17), `user_timezone`, `user_utc_offset`, tidy-up's `memory_consolidation`, `memory_consolidation_model`, `memory_consolidation_daily_cap_usd`, `memory_last_consolidated_run`, and the budget's `monthly_budget_usd` and `budget_alerted` (`YYYY-MM:80:<budget>,YYYY-MM:100:<budget>`, §6.22) |
@@ -889,7 +889,11 @@ helper holds its launch lock only while a unit registers. A direct command
 runs alone.
 
 Agentd drains stdout and stderr continuously with bounded buffers. The model
-gets the beginning and the app log gets the end. Literal key values are
+gets the output whole up to 8,000 characters, and of a longer one its first
+3,000 and its last 5,000 with a note of what's left out between (0.27.0;
+before, only the first 8,000, so a build's error or anything on stderr after
+a long stdout was cut off and the model ran the command again to see it).
+The app log gets the end. Literal key values are
 redacted with the command's credential snapshot. Systemd enforces the
 command's time limit and stops its process group when cancelled.
 

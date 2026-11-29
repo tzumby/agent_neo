@@ -1,0 +1,28 @@
+# Once, on a home desktop you installed yourself (make home-bootstrap, after
+# ssh-copy-id): passwordless sudo for your admin account, so later runs don't
+# ask, and SSH by key only. Run with your sudo password (-K) and key-only
+# authentication, so the key has worked before passwords are turned off.
+# make home-usb's installer sets both up already.
+- name: Bootstrap a home desktop
+  hosts: home
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Check for classic sudo (sudo.ws), which Ansible uses
+      ansible.builtin.raw: test -x /usr/bin/sudo.ws
+      become: false
+      register: home_sudo_ws
+      changed_when: false
+      failed_when: false
+
+    - name: Stop without classic sudo
+      ansible.builtin.fail:
+        msg: >-
+          /usr/bin/sudo.ws (classic sudo) isn't on the desktop. Ubuntu Server
+          26.04 includes it; install Ubuntu Server 26.04 (README, Running it at home).
+      when: home_sudo_ws.rc != 0
+
+    - name: Lock down SSH and sudo
+      ansible.builtin.include_role:
+        name: home
+        tasks_from: access.yml

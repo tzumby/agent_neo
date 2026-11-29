@@ -34,13 +34,13 @@
   notify: Restart tailnet-proxy
 
 # Only used if the node has to log in again; the identity in the state
-# directory is normally enough. Read on the controller with your AWS
-# credentials.
-- name: Write the auth key (from SSM)
+# directory is normally enough. Read on the controller: from SSM with your AWS
+# credentials, or from a home host's Keychain.
+- name: Write the auth key
   ansible.builtin.copy:
     dest: /etc/tailnet-proxy.env
     content: |
-      TS_AUTHKEY={{ lookup('amazon.aws.ssm_parameter', tailnet_proxy_params ~ '/auth_key', region=tailnet_proxy_ssm_region) }}
+      TS_AUTHKEY={{ lookup('neo_secret', tailnet_proxy_params ~ '/auth_key', backend=tailnet_proxy_secrets_backend, region=tailnet_proxy_ssm_region) }}
     mode: "0600"
   no_log: true
   notify: Restart tailnet-proxy

@@ -10,9 +10,14 @@ terraform.tfvars
 *.retry
 # Written by the Makefile from aws_ec2.yml.tmpl
 ansible/inventory/aws_ec2.yml
+# A home desktop (scripts/home-box.py) and its inventory (from home.yml.tmpl)
+home.mk
+ansible/inventory/home.yml
 
 # Local output
 screenshots/
+# make home-usb's installer ISO: it holds your WiFi password
+build/home-usb/
 
 # Python
 __pycache__/

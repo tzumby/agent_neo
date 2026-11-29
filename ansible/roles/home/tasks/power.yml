@@ -1,0 +1,121 @@
+# An always-on machine: no sleeping, WiFi that doesn't doze off, and a boot
+# that doesn't wait on an unplugged network port.
+
+- name: Never sleep, suspend or hibernate
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    masked: true
+  loop: "{{ home_masked_sleep_targets }}"
+
+- name: Install iw (WiFi settings)
+  ansible.builtin.apt:
+    name: iw
+    state: present
+    install_recommends: false
+
+# Power saving makes Intel WiFi (iwlwifi) drop connections and answer late;
+# this machine is a server. The module options keep it off from boot; the
+# unit turns it off on interfaces that are already up.
+- name: Turn WiFi power saving off in the driver
+  ansible.builtin.copy:
+    dest: /etc/modprobe.d/neo-agent-wifi.conf
+    content: |
+      # Managed by Ansible (home role): an always-on host.
+      options iwlwifi power_save=0
+      options iwlmvm power_scheme=1
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install the WiFi power-saving script
+  ansible.builtin.copy:
+    dest: /usr/local/sbin/neo-wifi-powersave
+    content: |
+      #!/bin/sh
+      # Managed by Ansible (home role): WiFi power saving off on every
+      # wireless interface.
+      for d in /sys/class/net/*/wireless; do
+        [ -e "$d" ] || continue
+        /usr/sbin/iw dev "$(basename "$(dirname "$d")")" set power_save off || true
+      done
+    owner: root
+    group: root
+    mode: "0755"
+  register: home_wifi_script
+
+- name: Install the WiFi power-saving unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/neo-wifi-powersave.service
+    content: |
+      # Managed by Ansible (home role).
+      [Unit]
+      Description=WiFi power saving off on every wireless interface
+      Wants=network-online.target
+      After=network-online.target
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/local/sbin/neo-wifi-powersave
+
+      [Install]
+      WantedBy=multi-user.target
+    owner: root
+    group: root
+    mode: "0644"
+  register: home_wifi_unit
+
+- name: Turn WiFi power saving off
+  ansible.builtin.systemd_service:
+    name: neo-wifi-powersave
+    enabled: true
+    state: "{{ 'restarted' if (home_wifi_unit.changed or home_wifi_script.changed) else 'started' }}"
+    daemon_reload: true
+
+# netplan marks wired ports it was given as required: an unplugged one would
+# hold the boot (and tailnet-proxy) for two minutes. One connection is enough.
+- name: Check for systemd-networkd
+  ansible.builtin.command: systemctl is-enabled systemd-networkd.service
+  register: home_networkd
+  changed_when: false
+  failed_when: false
+
+- name: Create systemd-networkd-wait-online's drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/systemd-networkd-wait-online.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: home_networkd.stdout == 'enabled'
+
+- name: Count any one connection as online
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/systemd-networkd-wait-online.service.d/neo-agent-any.conf
+    content: |
+      # Managed by Ansible (home role).
+      [Service]
+      ExecStart=
+      ExecStart=/usr/lib/systemd/systemd-networkd-wait-online --any --timeout=60
+    owner: root
+    group: root
+    mode: "0644"
+  when: home_networkd.stdout == 'enabled'
+  notify: Reload systemd
+
+# netplan files hold the WiFi password; netplan itself wants them 0600.
+- name: Find netplan's files
+  ansible.builtin.find:
+    paths: /etc/netplan
+    patterns: "*.yaml"
+  register: home_netplan
+
+- name: Keep netplan's files (WiFi password) readable by root only
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    owner: root
+    group: root
+    mode: "0600"
+  loop: "{{ home_netplan.files }}"
+  loop_control:
+    label: "{{ item.path }}"

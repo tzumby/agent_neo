@@ -85,7 +85,11 @@ func main() {
 	allow := flag.String("allow", "", "comma-separated Tailscale login names allowed in (default: whoever the tailnet policy lets through)")
 	allowTags := flag.String("allow-tags", "", "comma-separated device tags allowed in, e.g. tag:laptop (as well as -allow)")
 	web := flag.String("web", "", "the web app's directory (index.html, assets/); empty: none")
+	port := flag.Uint("port", 0, "UDP port for WireGuard and peer-to-peer traffic (0: pick one); fixed so a host firewall can let LAN peers in directly")
 	flag.Parse()
+	if *port > 65535 {
+		log.Fatalf("bad -port: %d", *port)
+	}
 
 	novncURL, err := url.Parse(*novnc)
 	if err != nil {
@@ -96,6 +100,7 @@ func main() {
 	srv := &tsnet.Server{
 		Hostname: *hostname,
 		Dir:      *stateDir,
+		Port:     uint16(*port),
 		UserLogf: log.Printf,
 		Logf:     func(string, ...any) {}, // tsnet's backend logs are very chatty
 	}

@@ -18,7 +18,7 @@ pub struct Config {
     /// The deployment's keys: ANTHROPIC_API_KEY and TOGETHER_API_KEY, and
     /// LLM_API_KEY for LLM_PROVIDER's. On a desktop they're in AGENTD_SECRETS
     /// (/etc/agentd/secrets.env, root:agentd 0640, written by Ansible from
-    /// SSM), which the shell user can't read. Optional: a key pasted in the
+    /// SSM or a home desktop's Keychain), which the shell user can't read. Optional: a key pasted in the
     /// app wins, and a desktop with none starts and asks for one. Never
     /// printed (Debug shows [REDACTED]).
     pub keys: Vec<(crate::llm::Provider, SecretString)>,

@@ -1,0 +1,25 @@
+# A desktop on a machine of yours (make home-usb or your own Ubuntu Server
+# install), reached over SSH on your LAN instead of SSM. These override
+# group_vars/all.yml for hosts in inventory/home.yml.
+neo_platform: home
+neo_secrets_backend: keychain
+
+ansible_connection: ssh
+# Over SSM there are no host keys; over SSH, check them (make home-find or
+# ssh-copy-id puts the desktop's in ~/.ssh/known_hosts).
+ansible_host_key_checking: true
+ansible_ssh_common_args: "-o ServerAliveInterval=30"
+
+# Keep the SSH server (the AWS desktop has none).
+common_removed_packages:
+  - ec2-instance-connect
+
+# 16 GB of RAM rather than the EC2 desktop's 4: more room for each shell
+# command, and more compressed swap.
+agentd_shell_memory_max: 4G
+common_zram_size_mb: 4096
+
+# A fixed port for tailnet-proxy's WireGuard, which the home role's inbound
+# firewall lets in, so your phone and laptop connect directly when they're on
+# the same LAN.
+tailnet_proxy_port: 41641

@@ -1,0 +1,16 @@
+# A home desktop, reached over SSH. The Makefile writes inventory/home.yml
+# from this file before each playbook (PLATFORM=home), with SSH_HOST, SSH_USER,
+# ENV and TAILNET_NAME from home.mk (make home-usb, make home-find or make
+# home-init). Edit this file, not the generated one.
+desktop:
+  hosts:
+    "@TAILNET_NAME@":
+      ansible_host: "@SSH_HOST@"
+      ansible_user: "@SSH_USER@"
+      # Its environment, which picks its secrets (/neo-agent/<env>/... in the
+      # Keychain), and its device name on your tailnet.
+      desktop_env: "@ENV@"
+      desktop_tailnet_name: "@TAILNET_NAME@"
+home:
+  hosts:
+    "@TAILNET_NAME@":

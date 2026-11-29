@@ -209,23 +209,23 @@
 # Notifications to the iPhone and Mac apps: your Apple APNs key, if you ran
 # make apns-key. Missing (you didn't) leaves the apps' notifications off; the
 # browsers' Web Push doesn't need it.
-- name: Read the APNs key for the apps (from SSM, if set up)
+- name: Read the APNs key for the apps (from SSM or the Keychain, if set up)
   ansible.builtin.set_fact:
-    agentd_apns: "{{ lookup('amazon.aws.ssm_parameter', agentd_ssm_prefix ~ '/apns', region=agentd_ssm_region, on_missing='skip') | default('', true) }}"
+    agentd_apns: "{{ lookup('neo_secret', agentd_ssm_prefix ~ '/apns', backend=agentd_secrets_backend, region=agentd_ssm_region, on_missing='skip') | default('', true) }}"
   no_log: true
 
-# The model keys (and the APNs key), read on the controller with your AWS
-# credentials, never by the desktop itself. root:agentd 0640: agentd reads it,
+# The model keys (and the APNs key), read on the controller (SSM with your
+# AWS credentials, or a home host's Keychain), never by the desktop itself. root:agentd 0640: agentd reads it,
 # the shell user can't. Both optional: a key pasted in the app is kept on the
 # desktop and wins (agentd 0.20.0), and a desktop with none asks for one.
-- name: Read the Anthropic key (from SSM, if stored)
+- name: Read the Anthropic key (if stored)
   ansible.builtin.set_fact:
-    agentd_anthropic_key: "{{ lookup('amazon.aws.ssm_parameter', agentd_ssm_prefix ~ '/llm/anthropic_api_key', region=agentd_ssm_region, on_missing='skip') | default('', true) }}"
+    agentd_anthropic_key: "{{ lookup('neo_secret', agentd_ssm_prefix ~ '/llm/anthropic_api_key', backend=agentd_secrets_backend, region=agentd_ssm_region, on_missing='skip') | default('', true) }}"
   no_log: true
 
-- name: Read the Together AI key (from SSM, if stored)
+- name: Read the Together AI key (if stored)
   ansible.builtin.set_fact:
-    agentd_together_key: "{{ lookup('amazon.aws.ssm_parameter', agentd_ssm_prefix ~ '/llm/together_api_key', region=agentd_ssm_region, on_missing='skip') | default('', true) }}"
+    agentd_together_key: "{{ lookup('neo_secret', agentd_ssm_prefix ~ '/llm/together_api_key', backend=agentd_secrets_backend, region=agentd_ssm_region, on_missing='skip') | default('', true) }}"
   no_log: true
 
 - name: Check the model provider
@@ -235,7 +235,7 @@
     fail_msg: agentd_llm_provider is anthropic or together.
     quiet: true
 
-- name: Write the keys agentd reads (from SSM)
+- name: Write the keys agentd reads
   ansible.builtin.copy:
     dest: /etc/agentd/secrets.env
     content: |

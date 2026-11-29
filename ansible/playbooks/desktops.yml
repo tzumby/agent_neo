@@ -7,4 +7,7 @@
       lock_timeout: 600
   roles:
     - common
+    # A machine of yours rather than EC2: SSH, an inbound firewall, no sleep.
+    - role: home
+      when: neo_platform == 'home'
     - desktop

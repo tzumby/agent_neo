@@ -59,8 +59,8 @@ pub fn system_prompt(
             format!("Saved keys:\n{}", keys.trim_end())
         };
         format!(
-            "- Shell: run_shell runs bash as an unprivileged worker in ~/work. The owner performs system \
-             administration through SSM. Risky commands can require review; if one is denied, don't look for a workaround. The shell reaches the internet only through a proxy that allows listed \
+            "- Shell: run_shell runs bash as an unprivileged worker in ~/work. The owner does system \
+             administration, as root, outside these tools. Risky commands can require review; if one is denied, don't look for a workaround. The shell reaches the internet only through a proxy that allows listed \
              sites; if it refuses a host the task needs (a 403 from the proxy), call request_access for that \
              exact host, and never work around the proxy. Only if a tool can't use a proxy at all (it connects \
              to addresses on its own and has no proxy setting), run that one command with direct_internet: the \

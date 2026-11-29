@@ -1,0 +1,14 @@
+- name: Reload ssh
+  ansible.builtin.systemd_service:
+    name: ssh
+    state: reloaded
+
+- name: Reload the inbound firewall
+  ansible.builtin.systemd_service:
+    name: neo-home-input
+    state: reloaded
+    daemon_reload: true
+
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true

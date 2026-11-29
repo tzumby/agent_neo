@@ -78,7 +78,7 @@ impl Agent {
         if let Some(why_not) = snap.refusal() {
             return Ok(format!(
                 "not done: {why_not}. Only strictly confined apps from verified publishers can be installed \
-                 this way; the owner can install others over SSM."
+                 this way; the owner can install others as root."
             ));
         }
         let card = json!({

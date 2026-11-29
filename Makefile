@@ -68,8 +68,12 @@ bootstrap: ## Create the S3 state bucket (one time; its own state stays local, i
 	$(TF_BOOTSTRAP) workspace select -or-create $(ENV)
 	$(TF_BOOTSTRAP) apply
 
+# The bootstrap stack's providers first: init reads the bucket's name from its
+# outputs, which fail (and leave the name empty) when the lock file asks for a
+# provider version that isn't installed yet.
 init: ## terraform init against the state bucket
 	$(aws_only)
+	$(TF_BOOTSTRAP) init -input=false >/dev/null
 	$(TF) init -reconfigure -backend-config="bucket=$$(TF_WORKSPACE=$(ENV) $(TF_BOOTSTRAP) output -raw state_bucket)" -backend-config="region=$(AWS_REGION)"
 
 plan: ## terraform plan, saved to tfplan

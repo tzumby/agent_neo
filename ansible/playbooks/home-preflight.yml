@@ -1,0 +1,138 @@
+# make preflight PLATFORM=home: checks that a home desktop can take a
+# deployment, and changes nothing. It reports everything it finds, then
+# fails if anything needs fixing first.
+- name: Check the home desktop
+  hosts: home
+  gather_facts: false
+  become: false
+  vars:
+    home_problems: []
+    home_notes: []
+  tasks:
+    - name: Check passwordless sudo
+      ansible.builtin.raw: sudo -n true
+      register: home_sudo
+      changed_when: false
+      failed_when: false
+
+    - name: Check for classic sudo (sudo.ws), which Ansible uses
+      ansible.builtin.raw: test -x /usr/bin/sudo.ws
+      register: home_sudo_ws
+      changed_when: false
+      failed_when: false
+
+    - name: Stop without sudo
+      ansible.builtin.fail:
+        msg: >-
+          {{ 'sudo asks for a password: run make home-bootstrap (once).' if home_sudo.rc != 0
+             else '/usr/bin/sudo.ws (classic sudo) is missing: install Ubuntu Server 26.04.' }}
+      when: home_sudo.rc != 0 or home_sudo_ws.rc != 0
+
+    - name: Gather facts
+      ansible.builtin.setup:
+      become: true
+
+    - name: Check the operating system and CPU
+      ansible.builtin.set_fact:
+        home_problems: "{{ home_problems + ['It runs ' ~ ansible_facts.distribution ~ ' ' ~ ansible_facts.distribution_version ~ ' on ' ~ ansible_facts.architecture ~ ': this needs Ubuntu 26.04 on x86_64 (amd64).'] }}"
+      when: >-
+        ansible_facts.distribution != 'Ubuntu' or ansible_facts.distribution_version != '26.04'
+        or ansible_facts.architecture != 'x86_64'
+
+    - name: Check memory
+      ansible.builtin.set_fact:
+        # A 4 GB machine reports less (firmware, integrated graphics).
+        home_problems: "{{ home_problems + ['Only ' ~ ansible_facts.memtotal_mb ~ ' MB of RAM: Chrome, the desktop and agentd need 4 GB.'] if ansible_facts.memtotal_mb < 3000 else home_problems }}"
+        home_notes: "{{ home_notes + [ansible_facts.memtotal_mb ~ ' MB of RAM: it works, but 8 GB or more is comfortable.'] if 3000 <= ansible_facts.memtotal_mb < 7000 else home_notes }}"
+
+    - name: Check disk space
+      ansible.builtin.set_fact:
+        home_problems: "{{ home_problems + ['Only ' ~ (home_root.size_available / 1e9) | round(1) ~ ' GB free on /: leave 20 GB for the desktop, Chrome and Nix.'] }}"
+      vars:
+        home_root: "{{ ansible_facts.mounts | selectattr('mount', 'equalto', '/') | first }}"
+      when: home_root.size_available < 20e9
+
+    - name: Look for a graphical login (Ubuntu Desktop)
+      ansible.builtin.command: systemctl is-enabled display-manager.service
+      register: home_dm
+      changed_when: false
+      failed_when: false
+
+    - name: Report a graphical login
+      ansible.builtin.set_fact:
+        home_problems: "{{ home_problems + ['A graphical login (display-manager.service) is set up: install Ubuntu Server instead of Ubuntu Desktop, whose power settings can suspend the machine.'] }}"
+      when: home_dm.rc == 0
+
+    - name: Check ufw
+      ansible.builtin.command: ufw status
+      become: true
+      register: home_ufw
+      changed_when: false
+      failed_when: false
+
+    - name: Report ufw
+      ansible.builtin.set_fact:
+        home_problems: "{{ home_problems + ['ufw is active: turn it off (sudo ufw disable); the home role installs its own inbound firewall.'] }}"
+      when: "'Status: active' in home_ufw.stdout"
+
+    - name: Check the resolver (systemd-resolved's stub, which the firewall rules expect)
+      ansible.builtin.command: readlink -f /etc/resolv.conf
+      register: home_resolv
+      changed_when: false
+      failed_when: false
+
+    - name: Report the resolver
+      ansible.builtin.set_fact:
+        home_problems: "{{ home_problems + ['/etc/resolv.conf is ' ~ home_resolv.stdout ~ ', not systemd-resolved stub (/run/systemd/resolve/stub-resolv.conf): the browser and shell of the agent resolve names only through 127.0.0.53.'] }}"
+      when: home_resolv.stdout != '/run/systemd/resolve/stub-resolv.conf'
+
+    # The outbound rules keep the agent off the private ranges; a LAN outside
+    # them would be open to it.
+    - name: Check the LAN's addresses
+      ansible.builtin.set_fact:
+        home_problems: "{{ home_problems + [home_lan_message] }}"
+      vars:
+        home_lan_message: >-
+          {{ 'No IPv4 default route: connect it to your network.' if not (ansible_facts.default_ipv4.address | default(''))
+             else 'Its LAN address ' ~ ansible_facts.default_ipv4.address ~ ' is outside 10/8, 172.16/12 and 192.168/16, which the firewall keeps the agent away from.' }}
+      when: ansible_facts.default_ipv4.address | default('') is not match('^(10[.]|192[.]168[.]|172[.](1[6-9]|2[0-9]|3[01])[.])')
+
+    - name: Check time sync
+      ansible.builtin.command: timedatectl show -p NTPSynchronized --value
+      register: home_ntp
+      changed_when: false
+      failed_when: false
+
+    - name: Report time sync
+      ansible.builtin.set_fact:
+        home_notes: "{{ home_notes + ['The clock is not synchronized yet (timedatectl): TLS and Tailscale need the right time; it usually syncs within minutes of boot.'] }}"
+      when: home_ntp.stdout != 'yes'
+
+    - name: Note the connection
+      ansible.builtin.set_fact:
+        home_notes: >-
+          {{ home_notes + ['On ' ~ (ansible_facts.default_ipv4.interface | default('?'))
+             ~ (' (WiFi)' if (ansible_facts.default_ipv4.interface | default('')) is match('^wl') else '')
+             ~ ', ' ~ (ansible_facts.default_ipv4.address | default('?'))
+             ~ '. Give it a fixed address (a DHCP reservation in your router), or run make home-find when it changes.'] }}
+
+    - name: Check the Tailscale auth key (on this Mac)
+      ansible.builtin.set_fact:
+        home_problems: "{{ home_problems + ['No Tailscale auth key for ' ~ desktop_env ~ ' in your Keychain: run make tailscale-key PLATFORM=home.'] }}"
+      when: >-
+        lookup('neo_secret', '/neo-agent/' ~ desktop_env ~ '/tailscale/auth_key',
+               backend=neo_secrets_backend, on_missing='skip') | length == 0
+
+    - name: Notes
+      ansible.builtin.debug:
+        msg: "{{ home_notes }}"
+      when: home_notes | length > 0
+
+    - name: Stop if anything needs fixing
+      ansible.builtin.fail:
+        msg: "{{ home_problems }}"
+      when: home_problems | length > 0
+
+    - name: Ready
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} ({{ ansible_host }}) can take a deployment: make deploy PLATFORM=home"

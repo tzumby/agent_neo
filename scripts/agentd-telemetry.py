@@ -8,6 +8,7 @@
   scripts/agentd-telemetry.py i-0123456789abcdef0 [--days 7]
   scripts/agentd-telemetry.py i-0123456789abcdef0 --task 5aa6b4283675
   scripts/agentd-telemetry.py i-0123456789abcdef0 --export telemetry.json [--days 7]
+  scripts/agentd-telemetry.py admin@192.168.1.50   (a home desktop, over SSH)
 
 With no option: each task of the last --days with its model calls, tool
 calls, tokens (prompt, read from the cache, written to it, output), cost,
@@ -22,7 +23,7 @@ tools by count, size of results, time and outcome.
 --export: every row of the last --days (model calls, tool calls and their
 runs) to a JSON file, for analysis elsewhere.
 
-Over SSM, reading agentd's database read-only. Only telemetry leaves the
+Over SSM (or SSH for a home desktop), reading agentd's database read-only. Only telemetry leaves the
 desktop: numbers, tool names, model names and task ids, never the user's
 requests, pages, command output or anything typed.
 """
@@ -37,6 +38,8 @@ import time
 from datetime import datetime
 
 import boto3
+
+from desktop_ssh import is_ssh, run_root_python
 
 REMOTE = r"""
 import base64, gzip, json, sqlite3, sys
@@ -110,7 +113,23 @@ def region() -> str:
     return os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "ca-central-1"
 
 
+def answer(stdout: str) -> dict | None:
+    for line in stdout.splitlines():
+        if line.startswith("TELEMETRY:"):
+            out = json.loads(gzip.decompress(base64.b64decode(line.removeprefix("TELEMETRY:"))))
+            if "error" in out:
+                sys.exit(out["error"])
+            return out
+    return None
+
+
 def remote(instance: str, args: dict) -> dict:
+    if is_ssh(instance):
+        result = run_root_python(instance, REMOTE, [json.dumps(args)])
+        out = answer(result.stdout)
+        if out is None:
+            sys.exit(f"No answer from the desktop (exit {result.returncode}): {result.stderr[:500]}")
+        return out
     ssm = boto3.client("ssm", region_name=region())
     quoted = json.dumps(args).replace("'", "'\\''")
     script = f"python3 - '{quoted}' <<'PY'\n{REMOTE}\nPY"
@@ -128,12 +147,9 @@ def remote(instance: str, args: dict) -> dict:
             continue
         if result["Status"] in ("Pending", "InProgress", "Delayed"):
             continue
-        for line in result["StandardOutputContent"].splitlines():
-            if line.startswith("TELEMETRY:"):
-                out = json.loads(gzip.decompress(base64.b64decode(line.removeprefix("TELEMETRY:"))))
-                if "error" in out:
-                    sys.exit(out["error"])
-                return out
+        out = answer(result["StandardOutputContent"])
+        if out is not None:
+            return out
         sys.exit(f"No answer from the desktop ({result['Status']}): {result['StandardErrorContent'][:500]}")
     sys.exit("Timed out waiting for the desktop. Check it: make agentd-logs")
 
@@ -326,12 +342,12 @@ def export(instance: str, path: str, days: int) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("instance")
+    parser.add_argument("instance", help="the EC2 desktop's instance id, or user@host for a home desktop")
     parser.add_argument("--days", type=int, default=7)
     parser.add_argument("--task")
     parser.add_argument("--export")
     args = parser.parse_args()
-    if not args.instance.startswith("i-"):
+    if not (args.instance.startswith("i-") or is_ssh(args.instance)):
         sys.exit("No desktop instance id: is Terraform's state reachable (make init)?")
     if args.task:
         detail(args.instance, args.task, args.days)

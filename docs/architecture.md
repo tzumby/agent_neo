@@ -220,6 +220,8 @@ Chat history, memory, saved keys, and screenshots live on the desktop volume. Op
 
 The desktop is one EC2 instance running Ubuntu 26.04 (x86_64 by default, `desktop_arch`). It sits in a private subnet with no public IP and no inbound rules. Ansible configures it over SSM Session Manager, and there is no SSH: `openssh-server` and `ec2-instance-connect` are removed.
 
+It can instead be a PC of yours on your home network (`PLATFORM=home`), with the same roles, reached over SSH. §5.10 covers what changes there.
+
 ### 5.1 Ansible: inventory, playbooks, roles
 
 - **Inventory:** `ansible/inventory/aws_ec2.yml.tmpl`. `make inventory`, which every playbook target and `lint` run first, writes the gitignored `aws_ec2.yml` from it with `AWS_REGION` and `ENV` filled in, since the plugin can't read them from the environment.
@@ -403,6 +405,66 @@ The desktop has a separate browser network table (§5.3). File permissions prote
 | `/run/neo-desktop/broker.sock` | Unix socket (native apps on) | agentd only (mode 0600 and the broker's peer check) |
 | tailnet :443 (web app, API, viewer), :5900 | Tailscale (tsnet, userspace) | Devices your tailnet's rules let through, and only the allowed logins if there's a list (§7.1) |
 | Inbound from the VPC or internet | none | Nothing: the security group has no inbound rules |
+| SSH 22 (a home desktop) | all interfaces | Your LAN only (the inbound firewall), your key, your admin account (§5.10) |
+| tailnet-proxy's WireGuard, UDP 41641 (a home desktop) | all interfaces | Anyone can send to it; WireGuard drops whatever isn't from a peer your tailnet allows |
+
+### 5.10 A home desktop (`PLATFORM=home`)
+
+The same desktop on an x86_64 PC on your LAN, such as a mini PC on WiFi. There's no Terraform and no AWS account. Everything above applies except what follows.
+
+- **Inventory and connection.**
+  - `make inventory` writes the gitignored `ansible/inventory/home.yml` from `home.yml.tmpl`, with the host in the groups `desktop` and `home`.
+  - The values come from the gitignored `home.mk`, which `scripts/home-box.py` writes: `SSH_HOST`, `SSH_USER` and `HOME_HOST_KEY`, plus `ENV` (default `home`) and `TAILNET_NAME` (default `neo-agent-home`).
+  - `group_vars/home.yml` overrides `all.yml`:
+    - `ansible_connection: ssh` with host key checking on;
+    - `neo_platform: home` and `neo_secrets_backend: keychain`;
+    - `openssh-server` kept (`common_removed_packages`);
+    - `agentd_shell_memory_max: 4G` and `common_zram_size_mb: 4096`, for 16 GB of RAM;
+    - `tailnet_proxy_port: 41641`.
+  - Become is still `sudo.ws`, which Ubuntu Server 26.04 ships. Your admin account has passwordless sudo, so your SSH key is root on the desktop, as your AWS profile is for the EC2 one.
+- **Secrets.** The `neo_secret` lookup (`ansible/lookup_plugins/neo_secret.py`) replaces `amazon.aws.ssm_parameter` in the agentd and tailnet_proxy roles.
+  - `backend=ssm` is that lookup, so AWS behaves as before.
+  - `backend=keychain` runs `/usr/bin/security find-generic-password -a neo-agent -s /neo-agent/<env>/...` on your Mac. The names are the same as the SSM paths.
+  - `scripts/put-secret.py --store keychain` and `put-apns-key.py --store keychain` write them, through `scripts/keychain_store.py`: `security -i`, with the value hex-encoded on stdin, never in argv.
+- **Role `home`** (`playbooks/desktops.yml`, between `common` and `desktop`, `when: neo_platform == 'home'`):
+  - **SSH and sudo** (`tasks/access.yml`, also run by `playbooks/home-bootstrap.yml`): `/etc/ssh/sshd_config.d/10-neo-agent.conf` turns off passwords and keyboard-interactive login and root login, and sets `AllowUsers` to your admin account only; forwarding is local only, for `make viewer` and `make cdp`. `/etc/sudoers.d/90-neo-admin` gives that account NOPASSWD.
+  - **Inbound firewall** (`neo-home-input.service`, table `inet neo_home_input`, policy drop): loopback, established, the ICMP and ICMPv6 that neighbour discovery and path MTU discovery need, DHCP client replies, SSH from RFC 1918, `fe80::/10` and `fc00::/7`, and UDP 41641. On AWS the security group does this job.
+  - **Power:** `sleep`, `suspend`, `hibernate`, `hybrid-sleep` and `suspend-then-hibernate` are masked. WiFi power saving is off in the driver (`iwlwifi power_save=0`, `iwlmvm power_scheme=1`) and on each wireless interface at boot (`neo-wifi-powersave.service`).
+  - **Boot:** `systemd-networkd-wait-online --any --timeout=60`, so an unplugged wired port doesn't hold up the boot.
+  - **netplan:** its files are root 0600, since they hold the WiFi password.
+- **The agent and the LAN.**
+  - The private IPv4 ranges were already closed to Chrome, the worker on both routes, and Squid.
+  - LAN devices also have global IPv6 addresses, which `ip6 daddr != 2000::/3` lets through. With `neo_block_ipv6_egress` (true on a home desktop), the `public_only` chains of `guard.nft` and `browser-guard.nft` reject all IPv6 instead, and Happy Eyeballs falls back to IPv4 at once.
+  - agentd, tailnet-proxy and root stay unrestricted, as on AWS.
+  - Nothing stops the agent reaching the home's own public IPv4 address, which the router answers on (hairpin NAT).
+- **tailnet-proxy** gets `-port 41641`, a fixed `tsnet.Server.Port`, so the inbound firewall can let peers on the same LAN connect directly instead of through DERP.
+- **The installer** (`make home-usb`, `scripts/home-box.py usb`). It takes Ubuntu Server 26.04's ISO, checks it, and rebuilds it with `xorriso -boot_image any replay`:
+  - **The checks:** `/.disk/info`; the server layers' `casper/*.manifest.full`; and `wpasupplicant` in the pool, which the layers leave out.
+  - **The boot menu:** `/boot/grub/grub.cfg` gets `autoinstall` on the kernel line (with nobody to answer the confirmation prompt) and a 5-second timeout.
+  - **`/autoinstall.yaml`:** an offline install (`apt.fallback: offline-install`, no installer refresh) onto the largest disk that isn't the stick (`storage.layout: direct`). It adds `wpasupplicant` from the pool and sets up your key with no SSH passwords and your account.
+  - **cloud-init `ssh_keys`:** an ed25519 host key made on the Mac, whose public half goes in `home.mk`.
+  - **late-commands:**
+    - the sudoers file the home role writes;
+    - the WiFi network as a netplan template (`/etc/neo-agent/wifi-first-boot.yaml`, 0600);
+    - `neo-wifi-first-boot.service`, which on first boot writes it for whichever `wl*` interface the machine has, runs `netplan apply`, and removes itself.
+  - **The end:** `shutdown: poweroff`. With no screen, the power light going out is the only sign the install finished.
+  - The console password is random and kept in the Keychain (`/neo-agent/<env>/console_password`). The ISO holds the WiFi password and the host key, so it's written 0600 to `build/home-usb/` (gitignored).
+- **Finding it** (`make home-find`): scans the Mac's LAN (at most 1,024 addresses) for port 22, runs `ssh-keyscan` on what answers, and matches the host key. Then it writes `SSH_HOST` to `home.mk` and the key to `~/.ssh/known_hosts`. A desktop you installed yourself uses `make home-init` and `make home-bootstrap` (`ssh-copy-id`, then the access tasks with your sudo password and key-only authentication) instead.
+- **Preflight** (`make preflight`, `playbooks/home-preflight.yml`, read-only):
+  - key login, then passwordless sudo and `sudo.ws`;
+  - Ubuntu 26.04 on x86_64;
+  - RAM, and 20 GB free on `/`;
+  - no display manager, and ufw off;
+  - systemd-resolved's stub as `/etc/resolv.conf`;
+  - a default route inside the blocked private ranges;
+  - time sync;
+  - the Tailscale key in the Keychain.
+- **The scripts** `agentd-reset.py` and `agentd-telemetry.py` take `user@host`. They run the same embedded program with `ssh … sudo -n python3 -` (`scripts/desktop_ssh.py`).
+- **Not on a home desktop:**
+  - disk encryption: an unattended reboot has nobody to type a passphrase;
+  - snapshots;
+  - waking it remotely: `make start` asks you to press the power button, and `make stop` powers it off;
+  - the BIOS's power-on-after-power-loss setting, which needs a screen once.
 
 ## 6. agentd: the agent on the desktop
 
@@ -1511,6 +1573,14 @@ SwiftUI apps for iPhone (iOS 26+, portrait) and Mac (macOS 15.6+, Apple silicon 
 | The desktop ↔ your AWS account | The instance role | SSM's managed policy only, denied the project's parameters; the metadata service is root-only on the desktop |
 | You ↔ the agent | Root over SSM and agentd | The owner administers the desktop through SSM. Agentd can call only fixed privileged helper operations. |
 
+On a home desktop (§5.10) three boundaries change:
+
+| Boundary | Who's on each side | What enforces it |
+|---|---|---|
+| Your LAN ↔ the desktop | Every device at home; the desktop | The inbound firewall (`neo_home_input`): SSH from the LAN with your key and admin account only, tailnet-proxy's WireGuard port, nothing else |
+| The agent ↔ your LAN | Chrome, `worker` and Squid; your devices | The private IPv4 ranges, as on AWS, and no IPv6 at all for them. Not the home's own public address |
+| Someone with the PC in hand | A thief; the disk | Nothing: the disk isn't encrypted. Chrome's sign-ins, the saved keys and the chat are readable from it |
+
 ### 9.2 Where each kind of data lives
 
 | Data | Where | Who can read it |
@@ -1544,7 +1614,8 @@ SwiftUI apps for iPhone (iOS 26+, portrait) and Mac (macOS 15.6+, Apple silicon 
 | Runaway model cost | The supervisor's checks (every 30 min of work or 60 turns: a stuck chat task waits on a card, a stuck scheduled run stops), the context budget, loop detection, tidy-up's daily cap ($0.50). Tasks have no daily budget: Together bills your account |
 | A lost laptop or phone | Remove the device in Tailscale's admin console. Keys can't be read back from the web app |
 | Destructive commands by mistake | Ordinary shell patterns ask when Auto approve is off. The worker has no root authority. Stop and runtime limits apply to its unit. |
-| Losing your data | Optional encrypted EBS snapshots retain seven daily recovery points. Pre-deploy database copies provide a local rollback path. |
+| Losing your data | Optional encrypted EBS snapshots retain seven daily recovery points. Pre-deploy database copies provide a local rollback path. A home desktop has no snapshots |
+| A device on your home LAN, or the agent reaching one | The home role's inbound firewall; the outbound private-range and IPv6 rules (§5.10) |
 
 ## 10. Operations
 
@@ -1567,10 +1638,11 @@ SwiftUI apps for iPhone (iOS 26+, portrait) and Mac (macOS 15.6+, Apple silicon 
 | `tailnet-test`, `tailnet-build`, `tailnet-deploy` | tailnet-proxy: `go vet` and tests (with package `door`); static linux build for `DESKTOP_ARCH`; the `tailnet_proxy` role with the web app (needs `tailscale-key`; deploy agentd first) |
 | `web-test`, `web-dev`, `web-smoke` | The web app (§7.2, §7.3): node unit tests; the whole stack on your machine with a scripted model and devdoor (http://127.0.0.1:8088/); a headless-Chrome click-through against it |
 | `app-tailscalekit`, `app-project`, `app-test`, `app-sim`, `app-device`, `app-mac` | The apps (§7.4): build TailscaleKit once; generate the Xcode project for `APPLE_TEAM_ID` (without it, list the teams this Mac can sign for); DesktopKit's tests; a Simulator build without signing; build, install and open on the iPhone connected by cable; build, install in /Applications and open on this Mac |
-| `stop`, `start` | Stop the desktop to save money (the disk stays; schedules don't run while it's off); start it again (back on your tailnet in a minute or two) |
+| `stop`, `start` | Stop the desktop to save money (the disk stays; schedules don't run while it's off); start it again (back on your tailnet in a minute or two). A home desktop powers off; you start it with its button |
+| `home-usb`, `home-find`, `home-init`, `home-bootstrap` | A home desktop (`PLATFORM=home`, §5.10): build the hands-off installer from Ubuntu Server 26.04's ISO (`ISO=`); find it on your LAN by its host key; record one you installed yourself (`SSH_HOST=`, `SSH_USER=`); and, for that one, your key, passwordless sudo and no SSH passwords (asks your sudo password once) |
 | `screenshot`, `viewer`, `cdp`, `shell` | Look at the desktop (screenshot file; noVNC on `localhost:6080`; Chrome DevTools on `localhost:9222`, full control of the logged-in browser while open; a shell), all over SSM |
 
-There's one desktop: targets reach it by Terraform's `desktop_instance_id` output (SSM) or through the inventory (Ansible). `AWS_PROFILE` (default `default`), `AWS_REGION` (default `ca-central-1`) and `ENV` (default `personal`) apply to every recipe; `DESKTOP_ARCH` (`amd64` or `arm64`) picks the build target and must match Terraform's `desktop_arch`. On macOS, Ansible runs with `no_proxy='*'` and `OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES`; otherwise forked workers crash in the system proxy lookup.
+There's one desktop: targets reach it by Terraform's `desktop_instance_id` output (SSM) or through the inventory (Ansible). With `PLATFORM=home`, they reach it over SSH as `SSH_USER@SSH_HOST` from `home.mk`, secrets go to the Keychain, and the Terraform targets refuse to run. `AWS_PROFILE` (default `default`), `AWS_REGION` (default `ca-central-1`) and `ENV` (default `personal`) apply to every recipe; `DESKTOP_ARCH` (`amd64` or `arm64`) picks the build target and must match Terraform's `desktop_arch`. On macOS, Ansible runs with `no_proxy='*'` and `OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES`; otherwise forked workers crash in the system proxy lookup.
 
 ### 10.2 Order for a new deployment
 
@@ -1636,6 +1708,8 @@ Found while writing this document. None of them is a known exploit; most are tra
 - The single fck-nat instance serves both AZs: a single point of failure.
 - Host firewall rules restrict the worker and desktop browsers. The security group allows outbound traffic for the other VM services.
 - The web app has no memory screen (the apps have one) and no "Run without asking" switch (only the API has it). Notifications to the apps are off until you add an APNs key (`make apns-key`), which needs the paid Apple Developer Program; the browsers' Web Push needs no account (§6.17).
+
+- A home desktop (§5.10): no disk encryption and no snapshots; the agent can reach the home's own public IP address. `make home-usb`'s installer was tested in a QEMU VM: UEFI, a SATA disk, Ubuntu Server 26.04.1, no network. The ISO was attached as a CD drive there, because QEMU's emulated USB stick stalled the install's copy step. It hasn't been tried on every PC's firmware or WiFi card; the WiFi first-boot step needs real hardware.
 
 - Native apps: the listed apps only, pixel input only with the Pixel input setting (0.24.0, off by default), one HCU process shared by every task, and you and the agent can act on the screen at the same time ([desktop-apps.md](desktop-apps.md) §9).
 

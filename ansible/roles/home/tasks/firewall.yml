@@ -1,0 +1,38 @@
+# On AWS the security group lets nothing in. At home the LAN can reach the
+# machine, so this drops everything inbound except SSH from the LAN,
+# tailnet-proxy's WireGuard, DHCP and the ICMP that IPv6 needs. (Outbound,
+# guard.nft and browser-guard.nft already keep the agent off the LAN.)
+
+- name: Create the firewall rules' directory
+  ansible.builtin.file:
+    path: /etc/neo-agent
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Write the inbound firewall rules
+  ansible.builtin.template:
+    src: home-input.nft.j2
+    dest: /etc/neo-agent/home-input.nft
+    owner: root
+    group: root
+    mode: "0644"
+    validate: nft -c -f %s
+  notify: Reload the inbound firewall
+
+- name: Install the inbound firewall unit
+  ansible.builtin.template:
+    src: neo-home-input.service.j2
+    dest: /etc/systemd/system/neo-home-input.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload the inbound firewall
+
+- name: Start the inbound firewall
+  ansible.builtin.systemd_service:
+    name: neo-home-input
+    enabled: true
+    state: started
+    daemon_reload: true

@@ -1,0 +1,18 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Inbound firewall for a home desktop (SSH from the LAN, tailnet-proxy)
+Wants=network-pre.target
+After=nftables.service
+# Not Before=ssh.socket: sockets start ahead of services (an ordering cycle);
+# sshd only takes keys anyway.
+Before=network-pre.target ssh.service tailnet-proxy.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/neo-agent/home-input.nft
+ExecReload=/usr/sbin/nft -f /etc/neo-agent/home-input.nft
+# Keep the rules installed across stops. Reloads replace them atomically.
+
+[Install]
+WantedBy=multi-user.target

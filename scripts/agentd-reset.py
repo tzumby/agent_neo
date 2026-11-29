@@ -7,8 +7,9 @@
 
   scripts/agentd-reset.py i-0123456789abcdef0 [--files] [--keep-copy] [--dry-run]
   scripts/agentd-reset.py i-0123456789abcdef0 --restore
+  scripts/agentd-reset.py admin@192.168.1.50 --name neo-agent-home   (a home desktop, over SSH)
 
-Over SSM, with agentd and Chrome stopped, it deletes:
+Over SSM (or SSH for a home desktop), with agentd and Chrome stopped, it deletes:
 - agentd's database: the chat, every task and scheduled run, memories,
   schedules and settings (the model and tidy-up go back to their defaults),
   and the copies of it made before upgrades (agentd.db.pre-*);
@@ -29,7 +30,8 @@ refuses while a task runs. Only counts leave the desktop: never messages,
 memories, sites or the names of saved keys.
 
 Uses the AWS profile and region from the environment (the Makefile sets both;
-on its own: your default profile, ca-central-1).
+on its own: your default profile, ca-central-1). A home desktop needs no AWS:
+your SSH key and passwordless sudo (make home-usb or make home-bootstrap).
 """
 
 import argparse
@@ -39,6 +41,8 @@ import sys
 import time
 
 import boto3
+
+from desktop_ssh import is_ssh, run_root_python
 
 # Runs on the desktop as root: `python3 - <action> [--files]`. Prints one JSON line.
 REMOTE = r"""
@@ -264,6 +268,12 @@ def desktop_name(instance: str) -> str:
 
 
 def run_remote(instance: str, action: str, files: bool) -> dict:
+    if is_ssh(instance):
+        result = run_root_python(instance, REMOTE, [action] + (["--files"] if files else []))
+        for line in result.stdout.splitlines():
+            if line.startswith("RESET_JSON:"):
+                return json.loads(line.removeprefix("RESET_JSON:"))
+        sys.exit(f"No answer from the desktop (exit {result.returncode}): {result.stderr[:500]}")
     ssm = boto3.client("ssm", region_name=region())
     script = f"python3 - {action}{' --files' if files else ''} <<'PY'\n{REMOTE}\nPY"
     command = ssm.send_command(
@@ -320,7 +330,8 @@ def describe(c: dict, files: bool) -> list[str]:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("instance")
+    parser.add_argument("instance", help="the EC2 desktop's instance id, or user@host for a home desktop")
+    parser.add_argument("--name", help="the desktop's name to confirm with (default: its TailnetName tag, or the host)")
     parser.add_argument("--files", action="store_true", help="also empty /home/worker/work")
     parser.add_argument("--keep-copy", action="store_true", help="move it all aside instead of deleting it")
     parser.add_argument("--restore", action="store_true", help="put the newest copy back")
@@ -329,7 +340,7 @@ def main():
     if args.restore and (args.keep_copy or args.files):
         sys.exit("--restore puts back what the copy has: no --keep-copy or --files with it.")
 
-    name = desktop_name(args.instance)
+    name = args.name or (args.instance.split("@", 1)[1] if is_ssh(args.instance) else desktop_name(args.instance))
     survey = run_remote(args.instance, "survey", False)
     status, before = survey["status"] or {}, survey["before"]
     running = (status.get("busy") or (status.get("sessions") or {}).get("working")

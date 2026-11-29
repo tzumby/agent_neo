@@ -26,16 +26,30 @@
   when: common_dpkg_updates.matched > 0
   changed_when: true
 
+# cache_valid_time trusts apt's "last updated" stamp, which can be newer than
+# the lists themselves: an offline install (make home-usb) touches it with the
+# ISO's months-old lists in place, whose package versions are gone from the
+# archive (404s). Ubuntu republishes -updates and -security at least daily
+# (apt keeps their publish time as the files' mtime), so without one from the
+# last two days the lists are stale: refresh them whatever the stamp says.
+- name: Check how old apt's package lists are
+  ansible.builtin.find:
+    paths: /var/lib/apt/lists
+    patterns: "*InRelease"
+    age: -2d
+  register: common_apt_recent_lists
+
 - name: Install base packages
   ansible.builtin.apt:
     name: "{{ common_packages }}"
     state: present
     install_recommends: false
     update_cache: true
-    cache_valid_time: 3600
+    cache_valid_time: "{{ 3600 if common_apt_recent_lists.matched > 0 else 0 }}"
 
-# Hosts are managed over SSM only.
-- name: Remove the SSH server
+# The EC2 desktop is managed over SSM only; a home host keeps its SSH server
+# (group_vars/home.yml), which the home role locks down.
+- name: Remove the SSH server (EC2) and EC2 Instance Connect
   ansible.builtin.apt:
     name: "{{ common_removed_packages }}"
     state: absent

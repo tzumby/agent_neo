@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+# Read before the installer's and cloud-init's drop-ins, so these win.
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+AllowUsers {{ home_admin_user }}
+# make viewer and make cdp forward local ports; nothing else is forwarded.
+AllowTcpForwarding local
+AllowAgentForwarding no
+X11Forwarding no
+PermitTunnel no

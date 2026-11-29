@@ -151,7 +151,7 @@ pub fn all_models() -> Vec<&'static str> {
 pub enum KeyFrom {
     /// Pasted in the app: kept in agentd's state directory.
     App,
-    /// The deployment's, in /etc/agentd/secrets.env (Ansible, from SSM).
+    /// The deployment's, in /etc/agentd/secrets.env (Ansible, from SSM or the Keychain).
     Deployment,
 }
 

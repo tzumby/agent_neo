@@ -7,6 +7,7 @@ common_packages:
   - unattended-upgrades
   - zram-tools
 
+# group_vars/home.yml keeps openssh-server on a home host.
 common_removed_packages:
   - openssh-server
   - ec2-instance-connect

@@ -1,7 +1,8 @@
 # Agent Neo
 
 An AI agent with its own always-on Linux desktop (XFCE and Google Chrome) in
-**your own AWS account**. You chat with it on your
+**your own AWS account**, or on
+[a PC of yours at home](#running-it-at-home-a-mini-pc). You chat with it on your
 [Tailscale](https://tailscale.com) tailnet, from a web app on a laptop or a
 phone, or from the [iPhone and Mac apps](#the-iphone-and-mac-apps-optional).
 It browses in its own logged-in Chrome, runs shell commands in a sandbox,
@@ -242,6 +243,181 @@ instance type, disk size, `desktop_arch` (`arm64` is about 13% cheaper; build
 with `DESKTOP_ARCH=arm64` too), the tailnet hostname and the NAT. `ENV=<name>`
 on every `make` gives a second, separate deployment in the same account.
 
+## Running it at home (a mini PC)
+
+The desktop can also run on an x86_64 PC on your home network, such as a mini
+PC on WiFi, instead of in AWS. It's the same desktop, agent, web app and apps,
+on the same tailnet. `PLATFORM=home` on every `make` picks it; without it,
+everything is as above. What's different at home:
+
+- **No AWS, no Terraform.** Your Mac reaches it over SSH, with your key and
+  your account only. The agent's accounts can't log in.
+- **Secrets live in your Mac's login Keychain** (`/neo-agent/home/...`), not
+  SSM: `make tailscale-key`, `make model-key` and the rest put them there.
+- **An inbound firewall** lets in SSH from your LAN and tailnet-proxy's
+  WireGuard (UDP 41641, so your phone connects directly when it's home), and
+  nothing else. The agent's browser and shell can't reach your LAN: private
+  IPv4 addresses are blocked as on AWS, and at home they get no IPv6 at all,
+  because LAN devices have global IPv6 addresses.
+- **It never sleeps**, and WiFi power saving is off.
+- **The disk isn't encrypted** (an unattended machine has nobody to type a
+  passphrase at boot), and there are no snapshots. Anyone who takes the PC
+  can read the chat, the saved keys and Chrome's sign-ins.
+
+**One desktop at a time.** The apps connect to whichever desktop is online,
+and the two share nothing: each has its own chat, memories, keys and Chrome
+sign-ins. Stop one (`make stop`, or `PLATFORM=home make stop`) before you use
+the other. At home the web app is at `https://neo-agent-home.<tailnet>.ts.net`.
+
+**What you need**, besides [Tailscale, once](#tailscale-once) and the build
+tools from [What you need](#what-you-need) (Ansible, uv, Rust with
+cargo-zigbuild, Go; not the AWS CLI or Terraform):
+
+- An x86_64 PC with 4 GB of RAM or more (8 GB or more is comfortable) and a
+  disk of 32 GB or more that it can have entirely. WiFi or Ethernet.
+- A USB stick of 8 GB or more.
+- `brew install xorriso`, to build the installer.
+- An SSH key on your Mac: `~/.ssh/id_ed25519.pub`, or make one with
+  `ssh-keygen -t ed25519`. Your key is root on the desktop (passwordless sudo,
+  as your AWS profile is for the EC2 desktop), so give it a passphrase.
+
+### Install Ubuntu, with no screen
+
+`make home-usb` builds an Ubuntu Server 26.04 installer that needs no screen,
+no keyboard and no network during the install. It erases the PC's disk,
+installs Ubuntu from the stick alone, then powers off. On its first boot the
+PC joins your WiFi, with SSH open to your key and an SSH host key made on your
+Mac, so `make home-find` can pick it out on your LAN.
+
+```sh
+export PLATFORM=home     # in every new shell, like AWS_PROFILE for AWS
+cd ~/Downloads
+curl -LO https://releases.ubuntu.com/26.04/ubuntu-26.04.1-live-server-amd64.iso
+curl -s https://releases.ubuntu.com/26.04/SHA256SUMS | grep live-server | shasum -a 256 -c --ignore-missing
+cd -
+make home-usb ISO=~/Downloads/ubuntu-26.04.1-live-server-amd64.iso
+```
+
+It asks for your WiFi network's name and password (twice). The account on the
+PC is your Mac's user name (`SSH_USER=<name>` for another), with the key
+`~/.ssh/id_ed25519.pub` (`SSH_KEY=<file.pub>` for another). The network must
+take a WPA2 password (a WPA2/WPA3 network is fine; WPA3-only isn't), and the
+PC's card must see it: the GB-BXi3-5010's dual-band Intel card does 2.4 and 5 GHz
+(Ubuntu Server includes its firmware).
+
+Then:
+
+1. **Write the stick.** `make home-usb` prints the `diskutil` and `dd`
+   commands, or use [balenaEtcher](https://etcher.balena.io). Everything on
+   the stick is erased.
+2. **Install.** Plug the stick into the PC and turn it on. With nothing
+   bootable on its disk, the PC boots the stick on its own, erases its disk,
+   installs (15 to 30 minutes) and **powers off: the power light goes out**.
+   If its disk has an operating system on it, see
+   [below](#if-its-disk-already-has-an-operating-system) first.
+3. **Take the stick out**, or the next boot installs again. Turn the PC on and
+   wait two minutes.
+4. **Find it:** `make home-find`. It scans your LAN for the host key, then
+   records the address in `home.mk` and in `~/.ssh/known_hosts`. Give the PC
+   a fixed address with a DHCP reservation in your router. When the address
+   changes, run `make home-find` again.
+5. **Delete the ISO** (`rm build/home-usb/*.iso`) and erase the stick
+   (`diskutil eraseDisk FAT32 STICK MBR /dev/diskN`): both hold your WiFi
+   password and the desktop's host key.
+
+#### If its disk already has an operating system
+
+The installer erases the disk, but the PC has to boot the stick first, and
+most PCs boot their own disk first. Without a screen and keyboard:
+
+1. **Try it anyway.** Some BIOSes boot a USB stick first. Plug the stick in,
+   turn the PC on and wait 45 minutes. If the light goes out, it worked:
+   carry on from step 3 above. If it's still on, the old system booted: hold
+   the power button for 5 seconds to turn it off.
+2. **If you can log in to the old system** (Linux, over SSH, as an admin;
+   `nmap -p 22 <your LAN>/24` finds it, and its WiFi card's maker shows in
+   `arp -a`), plug the stick into the PC first, then over SSH:
+
+   ```sh
+   lsblk -d -o NAME,SIZE,TRAN,MODEL   # the PC's own disk is sata (or nvme), the stick usb
+   sudo wipefs -a -f /dev/sdX         # that disk, not the stick: its partition tables go
+   sudo poweroff
+   ```
+
+   The old system keeps running until it powers off. Then turn the PC on:
+   with nothing bootable on its disk, it boots the stick.
+3. **Otherwise, blank the disk on your Mac.** The GB-BXi3-5010 takes an
+   mSATA SSD, so you need an mSATA-to-USB adapter (a few dollars; a 2.5"
+   drive, which the GB-BXi3H-5010 can also have, needs a SATA-to-USB one).
+   - Unplug the PC, undo the screws on its bottom and take the SSD out.
+   - Connect it to your Mac through the adapter. If macOS says it can't
+     read the disk, click **Ignore**.
+   - `diskutil list external` and find the SSD by its size: it's marked
+     `(external, physical)`. Be sure, because the next command erases
+     whichever disk you name.
+   - `diskutil zeroDisk short /dev/diskN` wipes its partition tables in a
+     second or two, so nothing on it can boot.
+   - `diskutil eject /dev/diskN`, put the SSD back and close the PC. Step 2
+     above then boots the stick on its own.
+
+   With two drives (an mSATA and a 2.5"), the installer uses the larger one:
+   blank both, or take out the one you don't want.
+
+When it goes wrong:
+
+- **The light is still on after an hour.** Either the install stopped on an
+  error, or the PC booted an old system from its disk instead of the stick
+  (see [above](#if-its-disk-already-has-an-operating-system)). Without a
+  screen there's nothing to see. With a TV and a USB keyboard, you can press
+  F12 at power on to pick the stick (on a Gigabyte BRIX; other makers use
+  F11, F8 or Esc).
+- **`make home-find` doesn't find it.** The WiFi name or password was wrong,
+  or the network is WPA3-only. Plug it into your router with a cable: the
+  installer set up wired DHCP too, and `make home-find` finds it there. Then
+  look with `make shell` and `systemctl status neo-wifi-first-boot`. The WiFi
+  settings are in `/etc/netplan/60-neo-agent-wifi.yaml`, or still in
+  `/etc/neo-agent/wifi-first-boot.yaml` if no wireless card showed up. Fix
+  them with `sudo nano` and `sudo netplan apply`.
+- **After a power cut, it stays off** until you press its button. The BIOS
+  setting that powers it on after a power loss (often "Restore on AC power
+  loss", under Power or Chipset) needs a screen once.
+- **The console password**, if you ever have a screen and keyboard, is in your
+  Keychain: `security find-generic-password -a neo-agent -s /neo-agent/home/console_password -w`.
+  SSH never takes it.
+
+Already have Ubuntu Server 26.04 on it, installed with a screen? Then record
+it, and run the one-time setup, which asks for your sudo password once, copies
+your key and turns SSH passwords off:
+
+```sh
+make home-init SSH_HOST=<its address> SSH_USER=<your account on it>
+make home-bootstrap
+```
+
+### Deploy at home
+
+```sh
+export PLATFORM=home
+make galaxy          # once: Ansible's collections
+make tailscale-key   # a new auth key, tagged tag:neo-agent, into your Keychain
+make model-key       # optional, as for AWS: or paste it in the app later
+make preflight       # the PC: Ubuntu 26.04, memory, disk, network, the Tailscale key (read-only)
+make deploy          # the desktop, agentd, tailnet-proxy (first run: 30-40 minutes on a mini PC)
+make url             # https://neo-agent-home.<tailnet>.ts.net
+```
+
+The rest works as it does on AWS: `make shell`, `viewer`, `cdp` and
+`agentd-logs` go over SSH, and so do `agentd-reset`, `agentd-telemetry`,
+`screenshot` and the updates in [Updating](#updating). `make stop` powers
+the PC off; to start it, press its power button (it can't be woken over
+WiFi).
+
+- Use WiFi or Ethernet, not both on the same network: the hardening's strict
+  reverse-path filter can drop replies that arrive on the other interface.
+- The agent can't reach your LAN, but it can reach your home's own public IP
+  address, which your router answers. Don't expose your router's admin page
+  on its internet side.
+
 ## Using it
 
 For an existing desktop, `make deploy` updates the browser firewall,
@@ -400,7 +576,10 @@ desktop is on. The app joins your tailnet as `neo-agent-iphone` or
 `neo-agent-mac`. If you turned on device approval, approve it in the admin
 console. The app opens on your desktop's chat. "No desktop yet" means no device
 tagged `tag:neo-agent` is online: check that the desktop is running
-(`make start`) and that `make url` prints its address.
+(`make start`) and that `make url` prints its address. If the web app works
+but the apps say this, the desktop joined with another tag (the auth key's):
+in the admin console, Machines → the desktop → ⋯ → Edit ACL tags, set
+`tag:neo-agent`, and next time make the key with that tag.
 
 ### Notifications for the apps (optional)
 
@@ -504,6 +683,9 @@ contain data deleted from the desktop. [EBS snapshot encryption](https://docs.aw
 
 ## How it keeps things apart
 
+On a home PC, some of this works differently: see
+[Running it at home](#running-it-at-home-a-mini-pc).
+
 - **Nothing comes in.** The desktop has no public IP and no inbound rules.
   tailnet-proxy dials out to Tailscale and SSM's agent dials out to AWS. Only
   devices on your tailnet reach the web app, and with `make tailscale-allow`,
@@ -588,10 +770,24 @@ it's yours if `APPLE_TEAM_ID` is set.
 make destroy
 ```
 
-The state bucket stays (`prevent_destroy`); delete it in the S3 console if you
-want it gone. Then delete the SSM parameters under `/neo-agent/personal/`
-and remove the desktop (and the apps' devices, `neo-agent-iphone` and
-`neo-agent-mac`) in Tailscale's admin console.
+Run it without `PLATFORM=home`. The state bucket stays (`prevent_destroy`);
+delete it in the S3 console if you want it gone. Then delete the SSM
+parameters under `/neo-agent/personal/`:
+
+```sh
+aws ssm get-parameters-by-path --path /neo-agent/personal --recursive --query 'Parameters[].Name' --output text \
+  | xargs -n 10 aws ssm delete-parameters --names
+```
+
+and remove the desktop (`neo-agent`) in Tailscale's admin console. Remove the
+apps' devices too (`neo-agent-iphone`, `neo-agent-mac`), unless you keep
+using them with a home desktop.
+
+A home desktop has nothing in AWS: `PLATFORM=home make stop` powers it off.
+To retire it, remove `neo-agent-home` in Tailscale's admin console, and its
+secrets from your Keychain (`security delete-generic-password -a neo-agent -s
+/neo-agent/home/<name>`, for each of `tailscale/auth_key`, `llm/...`,
+`console_password`).
 
 ## Notes
 

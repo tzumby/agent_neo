@@ -1,0 +1,39 @@
+#!/usr/sbin/nft -f
+# {{ ansible_managed }}
+# What may come in to a home host (loaded by neo-home-input.service).
+# Declare, delete and re-create the table so reloading is atomic.
+table inet neo_home_input
+delete table inet neo_home_input
+
+table inet neo_home_input {
+  chain input {
+    type filter hook input priority filter; policy drop;
+
+    iifname "lo" accept
+    ct state established,related accept
+    ct state invalid drop
+
+    # IPv6 needs neighbour discovery and router advertisements; both need
+    # the errors that path MTU discovery relies on.
+    icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
+    icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
+    icmp type echo-request limit rate 5/second accept
+    icmpv6 type echo-request limit rate 5/second accept
+
+    # Address leases from your router.
+    udp sport 67 udp dport 68 accept
+    meta nfproto ipv6 udp sport 547 udp dport 546 accept
+
+    # SSH, from your LAN only.
+    ip saddr { {{ home_ssh_sources_v4 | join(', ') }} } tcp dport 22 accept
+    ip6 saddr { {{ home_ssh_sources_v6 | join(', ') }} } tcp dport 22 accept
+{% if home_tailnet_port | int > 0 %}
+
+    # tailnet-proxy's WireGuard, so devices on this LAN connect directly
+    # (it authenticates every packet; the tailnet's policy decides who).
+    udp dport {{ home_tailnet_port }} accept
+{% endif %}
+
+    counter
+  }
+}

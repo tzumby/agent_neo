@@ -1,0 +1,24 @@
+# The home role: what a machine of yours on your LAN needs that the EC2
+# desktop gets from AWS (group_vars/home.yml turns it on with neo_platform:
+# home). SSH in place of SSM, an inbound firewall in place of the security
+# group, and a server that never sleeps.
+
+# The account Ansible connects as: SSH key only, passwordless sudo.
+home_admin_user: "{{ ansible_user }}"
+
+# Who may open SSH: your LAN's private ranges, IPv6 link-local and ULA.
+home_ssh_sources_v4: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]
+home_ssh_sources_v6: ["fe80::/10", "fc00::/7"]
+
+# tailnet-proxy's WireGuard port, let in so devices on the same LAN connect
+# directly (group_vars/home.yml); 0 lets nothing extra in.
+home_tailnet_port: "{{ tailnet_proxy_port | default(0) }}"
+
+# Systemd sleep states, all masked: an always-on desktop that suspends drops
+# off your tailnet and misses its schedules.
+home_masked_sleep_targets:
+  - sleep.target
+  - suspend.target
+  - hibernate.target
+  - hybrid-sleep.target
+  - suspend-then-hibernate.target

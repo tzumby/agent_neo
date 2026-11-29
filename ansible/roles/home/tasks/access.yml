@@ -1,0 +1,23 @@
+# SSH is how you (and Ansible) reach a home host, in place of SSM: your key
+# only, your admin account only, so the agent's own accounts (agent, worker)
+# can't log in. Also run by playbooks/home-bootstrap.yml, after a key login
+# has worked, so turning passwords off can't lock you out.
+
+- name: Let the admin account use sudo without a password
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/90-neo-admin
+    content: "{{ home_admin_user }} ALL=(ALL) NOPASSWD:ALL\n"
+    owner: root
+    group: root
+    mode: "0440"
+    validate: visudo -cf %s
+
+- name: Allow SSH logins with a key, by the admin account only
+  ansible.builtin.template:
+    src: sshd.conf.j2
+    dest: /etc/ssh/sshd_config.d/10-neo-agent.conf
+    owner: root
+    group: root
+    mode: "0644"
+    validate: /usr/sbin/sshd -t -f %s
+  notify: Reload ssh

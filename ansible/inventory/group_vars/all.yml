@@ -1,4 +1,16 @@
-# All hosts are reached through SSM Session Manager; no SSH.
+# Where the desktop runs: aws (the EC2 desktop, reached over SSM; the
+# default) or home (a machine of yours, reached over SSH: group_vars/home.yml
+# overrides the connection settings below).
+neo_platform: aws
+# Where the controller reads secrets: ssm (Parameter Store, with your AWS
+# credentials) or keychain (this Mac's login Keychain, for a home host).
+neo_secrets_backend: ssm
+# On a home LAN, devices have global IPv6 addresses that the private-range
+# rules can't tell from the internet's, so there the agent's browser, shell
+# and proxy get no IPv6 (guard.nft, browser-guard.nft).
+neo_block_ipv6_egress: "{{ neo_platform == 'home' }}"
+
+# The EC2 desktop is reached through SSM Session Manager; no SSH.
 ansible_connection: amazon.aws.aws_ssm
 ansible_aws_ssm_region: "{{ lookup('ansible.builtin.env', 'AWS_REGION', default='ca-central-1') }}"
 ansible_aws_ssm_s3_addressing_style: virtual

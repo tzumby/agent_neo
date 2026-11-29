@@ -1,0 +1,8 @@
+- name: Lock down SSH and sudo
+  ansible.builtin.import_tasks: access.yml
+
+- name: Filter what comes in from the LAN
+  ansible.builtin.import_tasks: firewall.yml
+
+- name: Stay awake and on the network
+  ansible.builtin.import_tasks: power.yml

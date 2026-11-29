@@ -2031,7 +2031,7 @@ impl Agent {
                     .as_str()
                     .is_some_and(|command| split_sudo(command).0) =>
             {
-                Some("system administration is available through SSM")
+                Some("system administration is the owner's, as root outside the agent")
             }
             Some("shell") if !self.cfg.shell_tool => Some("the shell tool is off"),
             _ if model.is_some_and(|m| !llm::Provider::of(m).is_some_and(|p| p.allows(m))) => {
@@ -4813,7 +4813,7 @@ impl Agent {
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<String> {
         if split_sudo(command).0 {
-            return Ok("not run: system administration is available to the owner through SSM.".into());
+            return Ok("not run: system administration is the owner's, as root outside the agent.".into());
         }
         let (keys, unknown) = self.secrets.used_by(command, asked);
         if !unknown.is_empty() {

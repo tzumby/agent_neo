@@ -576,7 +576,10 @@ desktop is on. The app joins your tailnet as `neo-agent-iphone` or
 `neo-agent-mac`. If you turned on device approval, approve it in the admin
 console. The app opens on your desktop's chat. "No desktop yet" means no device
 tagged `tag:neo-agent` is online: check that the desktop is running
-(`make start`) and that `make url` prints its address.
+(`make start`) and that `make url` prints its address. If the web app works
+but the apps say this, the desktop joined with another tag (the auth key's):
+in the admin console, Machines → the desktop → ⋯ → Edit ACL tags, set
+`tag:neo-agent`, and next time make the key with that tag.
 
 ### Notifications for the apps (optional)
 
@@ -767,10 +770,24 @@ it's yours if `APPLE_TEAM_ID` is set.
 make destroy
 ```
 
-The state bucket stays (`prevent_destroy`); delete it in the S3 console if you
-want it gone. Then delete the SSM parameters under `/neo-agent/personal/`
-and remove the desktop (and the apps' devices, `neo-agent-iphone` and
-`neo-agent-mac`) in Tailscale's admin console.
+Run it without `PLATFORM=home`. The state bucket stays (`prevent_destroy`);
+delete it in the S3 console if you want it gone. Then delete the SSM
+parameters under `/neo-agent/personal/`:
+
+```sh
+aws ssm get-parameters-by-path --path /neo-agent/personal --recursive --query 'Parameters[].Name' --output text \
+  | xargs -n 10 aws ssm delete-parameters --names
+```
+
+and remove the desktop (`neo-agent`) in Tailscale's admin console. Remove the
+apps' devices too (`neo-agent-iphone`, `neo-agent-mac`), unless you keep
+using them with a home desktop.
+
+A home desktop has nothing in AWS: `PLATFORM=home make stop` powers it off.
+To retire it, remove `neo-agent-home` in Tailscale's admin console, and its
+secrets from your Keychain (`security delete-generic-password -a neo-agent -s
+/neo-agent/home/<name>`, for each of `tailscale/auth_key`, `llm/...`,
+`console_password`).
 
 ## Notes
 

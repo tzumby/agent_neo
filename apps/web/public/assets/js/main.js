@@ -2,10 +2,12 @@
 // settings and usage. Served by tailnet-proxy from the desktop itself, on your
 // tailnet.
 
+import { agentDot, mountAgent, mountNeeds, mountNewAgent } from "./agentpages.js";
+import { agentBadge, colorOf, homeOf, isMain, showsAgents } from "./agents.js";
 import { api } from "./api.js";
 import { mountChat } from "./chat.js";
 import { MAIN, chatHash, lastConversation, needsYou, parseRoute, rememberConversation, sessionTitle } from "./conversations.js";
-import { busyButton } from "./dom.js";
+import { busyButton, fill, h, icon } from "./dom.js";
 import { mountChats, mountDesktop, mountKeys, mountSchedules, mountSettings, mountUsage } from "./pages.js";
 import { Store } from "./store.js";
 
@@ -23,6 +25,10 @@ const views = {
   keys: { el: $("#view-keys"), title: "Keys and tokens" },
   settings: { el: $("#view-settings"), title: "Settings" },
   usage: { el: $("#view-usage"), title: "Usage", nav: "settings" },
+  // Agents the person made (docs/project-agents.md).
+  agent: { el: $("#view-agent"), title: "Agent" },
+  "new-agent": { el: $("#view-new-agent"), title: "New agent", nav: "none" },
+  needs: { el: $("#view-needs"), title: "Needs you" },
 };
 
 /** A new conversation, and to it. The one on screen is already new if nothing's in it yet. */
@@ -44,6 +50,9 @@ const pages = {
   keys,
   settings: mountSettings(store, views.settings.el, session),
   usage: mountUsage(store, views.usage.el),
+  agent: mountAgent(store, views.agent.el, { onTitle: (name) => current === "agent" && ($("#view-title").textContent = name) }),
+  "new-agent": mountNewAgent(store, views["new-agent"].el),
+  needs: mountNeeds(store, views.needs.el),
 };
 mountChat(store, views.chat.el, {
   openDesktop: () => (location.hash = "#/desktop"),
@@ -67,7 +76,9 @@ function route() {
   }
   // A desktop from before conversations has neither the list nor usage.
   const older = store.sessionsSupported === false;
-  if (!views[view] || (older && (view === "chats" || view === "usage"))) {
+  // An agent's page is for an agent the person made; agents need a desktop that has them.
+  const noAgents = store.agentsSupported === false && (view === "agent" || view === "new-agent" || view === "needs");
+  if (!views[view] || noAgents || (older && (view === "chats" || view === "usage"))) {
     view = "chat";
     id = MAIN;
     history.replaceState(null, "", "#/chat");
@@ -107,12 +118,52 @@ function showChrome() {
   $("#nav-chat").href = chatHash(store.currentId);
   $("#chat-actions").hidden = current !== "chat" || !known;
   const info = store.currentSession;
-  $("#view-title").textContent = current === "chat" && known && info ? sessionTitle(info) : views[current]?.title || "Chat";
+  const agent = isMain(store.agent) ? null : store.currentAgent;
+  // An agent's own conversation goes by the agent's name (renamed since, too).
+  const title = agent && store.currentId === homeOf(agent) ? agent.name : info ? sessionTitle(info) : null;
+  if (current === "agent") $("#view-title").textContent = agent?.name || views.agent.title;
+  else $("#view-title").textContent = current === "chat" && known && title ? title : views[current]?.title || "Chat";
+  renderAgents();
   // Another conversation waiting on the person: a dot on the way to the list.
   const elsewhere = store.sessions.some((s) => s.id !== store.currentId && needsYou(s));
   $("#chat-list-dot").hidden = !elsewhere;
   $("#nav-chats-badge").hidden = !elsewhere || current === "chats";
 }
+// --- Agents, above the navigation (docs/project-agents.md) ------------------------------
+
+let drawnAgents = null;
+function renderAgents() {
+  const nav = $("#agents");
+  const show = store.agentsSupported === true && showsAgents(store.agents, store.slots);
+  nav.hidden = !show;
+  document.body.classList.toggle("has-agents", show);
+  $("#nav-agent").hidden = !show || isMain(store.agent);
+  const needing = store.agents.filter((a) => agentBadge(a)?.tone === "needs").length;
+  $("#nav-needs").hidden = !show;
+  $("#nav-needs-badge").hidden = !needing;
+  $("#nav-needs-badge").textContent = String(needing);
+  if (!show) return;
+  const key = JSON.stringify([store.agents.map((a) => [a.id, a.name, a.color, a.state, a.needs_you, a.home_session]), store.agent, store.slots, current]);
+  if (key === drawnAgents) return;
+  drawnAgents = key;
+  const slots = store.slots || { free: 0 };
+  fill(nav,
+    h("p", { class: "agents-head" }, "Agents"),
+    h("ul", { class: "agents-list" }, store.agents.map((a) => {
+      const here = a.id === store.agent;
+      const badge = agentBadge(a);
+      return h("li", null,
+        h("a", { class: "agent-link", href: chatHash(homeOf(a)), "aria-current": here ? "true" : null, dataset: { color: colorOf(a) } },
+          agentDot(a),
+          h("span", { class: "agent-name" }, isMain(a) ? "Main agent" : a.name),
+          badge?.tone === "working"
+            ? h("span", { class: "spinner agent-working", role: "img", "aria-label": "Working" })
+            : badge ? h("span", { class: `agent-badge is-${badge.tone}` }, badge.text) : null));
+    })),
+    h("a", { class: "agent-new", href: "#/new-agent", "aria-current": current === "new-agent" ? "page" : null,
+      title: slots.free ? `${slots.free} free` : "No slots free" }, icon("plus"), "New agent"));
+}
+
 route();
 
 // --- The desktop's status, beside the navigation -------------------------------------
@@ -128,10 +179,12 @@ const STAGES = {
 };
 
 let supported = store.sessionsSupported;
+let agentsKnown = store.agentsSupported;
 store.subscribe(() => {
   // The desktop turned out to be older (or was updated): the routes it has.
-  if (store.sessionsSupported !== supported) {
+  if (store.sessionsSupported !== supported || store.agentsSupported !== agentsKnown) {
     supported = store.sessionsSupported;
+    agentsKnown = store.agentsSupported;
     route();
   }
   // The store moved on by itself (the conversation was deleted, or an older

@@ -60,7 +60,9 @@ extension FocusedValues {
 /// The conversations, as ChatGPT's sidebar: New conversation at the top,
 /// then each conversation's title, most recent first (what it's doing at the
 /// end of the row), then the archived ones (folded), and Settings at the
-/// foot. Right-click to rename, archive or delete.
+/// foot. Right-click to rename, archive or delete. On a desktop with agents
+/// (docs/project-agents.md), the agents come first: the list is the
+/// conversations of the one picked.
 private struct ConversationSidebar: View {
     let store: ChatStore
     let client: AgentClient
@@ -68,6 +70,19 @@ private struct ConversationSidebar: View {
     @State private var showArchived = false
     @State private var renaming: AgentSession?
     @State private var deleting: AgentSession?
+    @State private var makingAgent = false
+    @State private var aboutAgent: AgentInfo?
+    @State private var showingNeeds = false
+
+    /// The desktop has room for agents, or has some.
+    private var showsAgents: Bool {
+        store.agentsAvailable == true && (store.agents.count > 1 || (store.slots?.total ?? 0) > 0)
+    }
+
+    private var listTitle: String {
+        guard store.agent != AgentInfo.main, let agent = store.currentAgent else { return "Conversations" }
+        return "\(agent.name)'s conversations"
+    }
     /// The chat's Settings (also ⌘,): it shows over the chat.
     @FocusedValue(\.openSettings) private var settings
 
@@ -75,10 +90,17 @@ private struct ConversationSidebar: View {
         VStack(spacing: 0) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 1) {
+                    if showsAgents {
+                        AgentsSection(
+                            store: store, make: { makingAgent = true }, about: { aboutAgent = $0 },
+                            needs: { showingNeeds = true }
+                        )
+                        .padding(.bottom, 14)
+                    }
                     SidebarButton(title: "New conversation", icon: "square.and.pencil", action: new)
                         .help("New conversation (⌘N)")
                         .padding(.bottom, 14)
-                    SidebarHeader(title: "Conversations")
+                    SidebarHeader(title: listTitle)
                     ForEach(store.sessions) { session in
                         row(session)
                     }
@@ -99,6 +121,16 @@ private struct ConversationSidebar: View {
             if showArchived { await store.loadArchived(client: client) }
         }
         .conversationEditing(store: store, client: client, renaming: $renaming, deleting: $deleting)
+        .sheet(isPresented: $makingAgent) {
+            NavigationStack { NewAgentSheet(store: store, client: client) }.macSheetSize(height: 440)
+        }
+        .sheet(item: $aboutAgent) { agent in
+            NavigationStack { AgentSheet(agent: agent, store: store, client: client) }.macSheetSize(height: 600)
+        }
+        .sheet(isPresented: $showingNeeds) {
+            NavigationStack { NeedsYouView(store: store, client: client) { store.select($0) } }
+                .macSheetSize(height: 480)
+        }
     }
 
     /// "Archived", folded: a tap shows them.
@@ -144,6 +176,83 @@ private struct ConversationSidebar: View {
                 session, rename: { renaming = session },
                 archive: { Task { await store.setArchived(!session.archived, session.id, client: client) } },
                 delete: { deleting = session })
+    }
+}
+
+/// The agents (the main agent first): each one's dot, name and what it's
+/// doing; New agent; Needs you, with how many agents wait on the user.
+/// Picking one shows its conversations; right-click (or ⓘ on the one
+/// picked) opens its page.
+private struct AgentsSection: View {
+    let store: ChatStore
+    let make: () -> Void
+    let about: (AgentInfo) -> Void
+    let needs: () -> Void
+
+    var body: some View {
+        let current = store.agent
+        let needing = store.agents.filter(\.needsUser).count
+        SidebarHeader(title: "Agents")
+        ForEach(store.agents) { agent in
+            AgentRow(agent: agent, selected: agent.id == current, about: { about(agent) }) {
+                store.show(agent: agent)
+            }
+            .contextMenu {
+                if !agent.isMain {
+                    Button("About \(agent.name)…") { about(agent) }
+                }
+            }
+        }
+        SidebarButton(title: "New agent", icon: "plus", action: make)
+            .help(store.slots.map { "\($0.free) of \($0.total) slots free" } ?? "New agent")
+        SidebarButton(title: needing > 0 ? "Needs you (\(needing))" : "Needs you", icon: "tray", action: needs)
+            .help("Every agent's open cards")
+    }
+}
+
+/// An agent: its dot and name, what it's doing at the end (a spinner while
+/// it works, an orange dot when it needs you), and ⓘ for its page when it's
+/// the one picked.
+private struct AgentRow: View {
+    let agent: AgentInfo
+    let selected: Bool
+    let about: () -> Void
+    let pick: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(action: pick) {
+                HStack(spacing: 8) {
+                    AgentDot(color: agent.color)
+                    Text(agent.isMain ? "Main agent" : agent.name)
+                        .font(.app(.body))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if agent.state == .working {
+                        ProgressView().controlSize(.mini).accessibilityLabel("Working")
+                    } else if agent.needsUser {
+                        Circle().fill(.orange).frame(width: 7, height: 7).accessibilityLabel("Needs you")
+                    }
+                }
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            if selected, !agent.isMain {
+                Button(action: about) {
+                    Image(systemName: "info.circle").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("About \(agent.name)")
+                .accessibilityLabel("About \(agent.name)")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(selected ? Theme.selection : hovering ? Theme.hover : .clear, in: .rect(cornerRadius: 8))
+        .onHover { hovering = $0 }
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

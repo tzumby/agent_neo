@@ -66,7 +66,9 @@ struct PhoneHome: View {
 }
 
 /// The conversations, most recent first: each with its last message and what
-/// it's doing. Swipe to archive or delete; touch and hold to rename.
+/// it's doing. Swipe to archive or delete; touch and hold to rename. On a
+/// desktop with agents (docs/project-agents.md), the Agents menu picks whose
+/// they are, and opens New agent, Needs you and the agent's own page.
 private struct ConversationList: View {
     let store: ChatStore
     let client: AgentClient
@@ -75,6 +77,19 @@ private struct ConversationList: View {
     @State private var showingSettings = false
     @State private var renaming: AgentSession?
     @State private var deleting: AgentSession?
+    @State private var makingAgent = false
+    @State private var aboutAgent: AgentInfo?
+    @State private var showingNeeds = false
+
+    /// The desktop has room for agents, or has some.
+    private var showsAgents: Bool {
+        store.agentsAvailable == true && (store.agents.count > 1 || (store.slots?.total ?? 0) > 0)
+    }
+
+    private var title: String {
+        guard store.agent != AgentInfo.main, let agent = store.currentAgent else { return "Conversations" }
+        return agent.name
+    }
 
     var body: some View {
         List {
@@ -107,11 +122,14 @@ private struct ConversationList: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(Theme.background)
-        .navigationTitle("Conversations")
+        .navigationTitle(title)
         .navigationSubtitle(subtitle)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button("Settings", systemImage: "slider.horizontal.3") { showingSettings = true }
+            }
+            if showsAgents {
+                ToolbarItem(placement: .topBarLeading) { agentsMenu }
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button("New conversation", systemImage: "square.and.pencil") { openConversation?.new() }
@@ -122,6 +140,41 @@ private struct ConversationList: View {
             NavigationStack { SettingsView(store: store, client: client) }
         }
         .conversationEditing(store: store, client: client, renaming: $renaming, deleting: $deleting)
+        .sheet(isPresented: $makingAgent) {
+            NavigationStack { NewAgentSheet(store: store, client: client) }
+        }
+        .sheet(item: $aboutAgent) { agent in
+            NavigationStack { AgentSheet(agent: agent, store: store, client: client) }
+        }
+        .sheet(isPresented: $showingNeeds) {
+            NavigationStack { NeedsYouView(store: store, client: client) { openConversation?.open($0) } }
+        }
+    }
+
+    /// Whose conversations: each agent (its own conversation opens), then
+    /// Needs you, New agent, and the agent on screen's page.
+    private var agentsMenu: some View {
+        let current = store.agent
+        let needing = store.agents.filter(\.needsUser).count
+        return Menu {
+            ForEach(store.agents) { agent in
+                Button {
+                    openConversation?.open(agent.homeSession)
+                } label: {
+                    Label(
+                        agent.isMain ? "Main agent" : agent.name,
+                        systemImage: agent.id == current ? "checkmark" : agent.needsUser ? "exclamationmark.circle" : "circle")
+                }
+            }
+            Divider()
+            Button(needing > 0 ? "Needs you (\(needing))" : "Needs you", systemImage: "tray") { showingNeeds = true }
+            Button("New agent…", systemImage: "plus") { makingAgent = true }
+            if let agent = store.currentAgent, !agent.isMain {
+                Button("About \(agent.name)…", systemImage: "info.circle") { aboutAgent = agent }
+            }
+        } label: {
+            Label(needing > 0 ? "Agents, \(needing) need you" : "Agents", systemImage: "person.2")
+        }
     }
 
     /// The desktop, and whether it's connected.

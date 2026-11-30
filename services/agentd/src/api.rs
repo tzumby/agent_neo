@@ -54,6 +54,7 @@ pub fn router(agent: Arc<Agent>) -> Router {
         )
         .route("/api/v1/sessions/{id}/queue/{qid}", delete(unqueue))
         .route("/api/v1/sessions/{id}/stop", post(stop_session))
+        .route("/api/v1/sessions/{id}/browser/front", post(session_browser_front))
         .route("/api/v1/usage", get(usage))
         .route("/api/v1/images/{id}", get(image))
         .route("/api/v1/settings", get(settings).put(put_settings))
@@ -582,8 +583,15 @@ fn agent_error(err: crate::agents::AgentError) -> Response {
 }
 
 /// The agents, the main agent first, and the slots left.
-async fn list_agents(State(agent): App) -> Response {
-    match agent.agents_view().await {
+#[derive(Deserialize)]
+struct AgentsQuery {
+    /// "1": whether each agent's Chrome answers, too.
+    browser: Option<String>,
+}
+
+async fn list_agents(State(agent): App, Query(query): Query<AgentsQuery>) -> Response {
+    let browsers = matches!(query.browser.as_deref(), Some("1" | "true"));
+    match agent.agents_view(browsers).await {
         Ok(view) => Json(view).into_response(),
         Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
     }
@@ -666,6 +674,26 @@ async fn delete_agent(
 async fn agent_browser_front(State(agent): App, Path(id): Path<String>) -> Response {
     match agent.browser_front(&id).await {
         Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(err) => agent_error(err),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct FrontBody {
+    /// The Action needed card being taken over: the tab it kept.
+    action: Option<String>,
+}
+
+/// Take over: the conversation's own Chrome (its agent's) and tab, in front.
+async fn session_browser_front(
+    State(agent): App,
+    Path(id): Path<String>,
+    body: Option<Json<FrontBody>>,
+) -> Response {
+    let action = body.and_then(|Json(body)| body.action);
+    match agent.session_front(&id, action.as_deref()).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(crate::agents::AgentError::NotFound) => error(StatusCode::NOT_FOUND, "no such conversation"),
         Err(err) => agent_error(err),
     }
 }
@@ -2072,7 +2100,8 @@ mod tests {
         );
 
         // The list of agents, and deleting with the wrong name typed.
-        let listed = body(list_agents(State(agent.clone())).await).await;
+        let listed =
+            body(list_agents(State(agent.clone()), Query(AgentsQuery { browser: None })).await).await;
         assert_eq!(listed["agents"][0]["id"], MAIN);
         assert_eq!(listed["agents"][1]["id"], id);
         assert_eq!(

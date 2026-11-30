@@ -1,6 +1,6 @@
 # Agents: plan
 
-*Status: plan, 2026-11-29; step 1 (agents in agentd) built and checked locally 2026-11-30, step 2 (the desktop's slots) built and checked on the home desktop the same day (all but a reboot), both on branch `project-agents`; steps 3 to 6 not yet. Decided by the user that day: an agent for each project with a Chrome profile of its own, created with a button in the app, 4 or 5 of them, contexts kept apart as the aim, and a main agent that messages them on its own and passes approvals along without giving any itself. The rest of §2 is proposed. It builds on the full edition's bots plan (`neo_agent/docs/agents-and-bots.md`, 2026-11-02): §13 says what's kept and what changed. Items marked UNVERIFIED need a check in their step before we rely on them. Written against agentd 0.28.0.*
+*Status: plan, 2026-11-29; step 1 (agents in agentd) built and checked locally 2026-11-30, step 2 (the desktop's slots) built and checked on the home desktop the same day (all but a reboot); step 3 (the web app) built and checked locally with `make web-smoke`; step 5 (the Mac and iPhone apps) built and compiled, not yet run against a desktop; all on branch `project-agents`, agentd 0.29.0. Step 4 (oversight and approvals) and step 6 (evals and docs) not yet. The allowance (§7.3) has its API but no screen until step 4, where it takes effect. Decided by the user that day: an agent for each project with a Chrome profile of its own, created with a button in the app, 4 or 5 of them, contexts kept apart as the aim, and a main agent that messages them on its own and passes approvals along without giving any itself. The rest of §2 is proposed. It builds on the full edition's bots plan (`neo_agent/docs/agents-and-bots.md`, 2026-11-02): §13 says what's kept and what changed. Items marked UNVERIFIED need a check in their step before we rely on them. Written against agentd 0.28.0.*
 
 ## 1. What we're building
 
@@ -272,12 +272,13 @@ Step 2 changes the desktop's setup and step 4 the approval rules: those are the 
 
 **Open (UNVERIFIED until their step):**
 
-- Bringing one Chrome's window in front of another's on the one display (§8.1).
 - Chrome's memory with real mail open, and five of them.
 - Google's sign-in in a second Chrome with remote debugging on (the main agent's signs in today).
 - A download folder per agent (§8.1).
 - Today's apps against an agentd with agents: they should show the main agent's conversations and ignore the rest.
 - **Step 2:** a reboot bringing back only the slots in use.
+
+**Checked on the home desktop (2026-11-30, Take over):** DevTools' `/json/activate` on one Chrome's tab raises that Chrome's window over another Chrome's under XFCE (the active window's process went from slot 1's Chrome to the main agent's). Nothing did it for the main agent's conversations, though, so after an agent's Chrome came up, Take over on a main-agent card showed the agent's Chrome. Take over now asks agentd for the conversation's window (`POST /sessions/{id}/browser/front`, with the card's kept tab), for every agent.
 
 **Checked on the home desktop (2026-11-30, step 2):** an agent made over agentd's socket started `neo-chrome@1` (enabled, DevTools on 9223, its own profile). A command of its, through the helper, ran as `worker1` in `/home/worker1/work`; had uv, Node, jq, ripgrep and gh from `worker`'s profile (so systemd follows the profile's links for `BindReadOnlyPaths=`); couldn't list `worker`'s, `worker2`'s or the desktop user's home or the Chrome profiles, or write to `/nix/store` or the tools mount; reached github.com through the proxy, and not example.org, the router, either DevTools port or agentd's socket. `worker`'s commands were as before, and slot 6 was refused. Deleting the agent (its name typed) stopped and disabled its Chrome, removed its profile and left `worker1` an empty `work/`. The desktop play's read-only look at agentd's database worked while agentd ran (WAL).
 

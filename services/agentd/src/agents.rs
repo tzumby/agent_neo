@@ -133,13 +133,14 @@ fn unix_now() -> i64 {
 
 impl Agent {
     /// The agents, the main agent first, and the slots: `{agents, slots:
-    /// {total, free}}`.
-    pub async fn agents_view(&self) -> Result<Value> {
+    /// {total, free}}`. `browsers`: whether each one's Chrome answers (a
+    /// DevTools call each, so only when asked: the apps' lists refresh often).
+    pub async fn agents_view(&self, browsers: bool) -> Result<Value> {
         let rows = self.store.agents()?;
         let today = self.agents_today();
         let mut agents = Vec::new();
         for row in &rows {
-            agents.push(self.describe_agent(row, &today).await);
+            agents.push(self.describe_agent(row, &today, browsers).await);
         }
         let used = rows.iter().filter(|row| row.slot.is_some()).count();
         Ok(json!({
@@ -154,7 +155,7 @@ impl Agent {
         if row.deleted.is_some() {
             return None;
         }
-        Some(self.describe_agent(&row, &self.agents_today()).await)
+        Some(self.describe_agent(&row, &self.agents_today(), true).await)
     }
 
     /// What each agent cost today.
@@ -171,8 +172,14 @@ impl Agent {
     /// An agent as the apps see it: its fields, and its state over all its
     /// conversations (as a conversation's: working › waiting › paused ›
     /// queued › idle), what it needs from the user, its jobs from the main
-    /// agent at work, its newest message and today's cost.
-    async fn describe_agent(&self, row: &AgentRow, today: &std::collections::HashMap<String, f64>) -> Value {
+    /// agent at work, its newest message, today's cost, and (`browser`, if
+    /// asked) whether its Chrome answers: "up", "down", or null.
+    async fn describe_agent(
+        &self,
+        row: &AgentRow,
+        today: &std::collections::HashMap<String, f64>,
+        probe: bool,
+    ) -> Value {
         let sessions = self.sessions_view(&row.id, false).unwrap_or_default();
         let rank = |state: &str| match state {
             "working" => 4,
@@ -197,11 +204,12 @@ impl Agent {
             .max_by_key(|last| last["ts"].as_i64().unwrap_or(0))
             .cloned();
         let browser = match row.slot {
-            None if row.id != MAIN => "down",
-            _ => match self.cdp_for(&row.id) {
+            _ if !probe => None,
+            None if row.id != MAIN => Some("down"),
+            _ => Some(match self.cdp_for(&row.id) {
                 Ok(cdp) if cdp.answers(Duration::from_millis(800)).await => "up",
                 _ => "down",
-            },
+            }),
         };
         json!({
             "id": row.id, "name": row.name, "color": row.color, "purpose": row.purpose,
@@ -257,7 +265,7 @@ impl Agent {
             }
         };
         tracing::info!(agent = %id, slot, by = ?by, "agent created");
-        let view = self.describe_agent(&row, &Default::default()).await;
+        let view = self.describe_agent(&row, &Default::default(), true).await;
         let mut event = view.clone();
         event["agent"] = json!(id);
         event["by"] = json!(by);
@@ -311,7 +319,7 @@ impl Agent {
             )?
             .ok_or(AgentError::NotFound)?;
         tracing::info!(agent = %id, by = ?by, allowance = allowance.is_some(), "agent changed");
-        let view = self.describe_agent(&updated, &self.agents_today()).await;
+        let view = self.describe_agent(&updated, &self.agents_today(), true).await;
         let mut event = view.clone();
         event["agent"] = json!(id);
         event["by"] = json!(by);
@@ -380,24 +388,43 @@ impl Agent {
         Ok(())
     }
 
-    /// Brings an agent's Chrome to the front of the screen, for Take over:
-    /// its home conversation's tab, else any of its pages.
+    /// Brings an agent's Chrome to the front of the screen (Open browser):
+    /// its own conversation's tab.
     pub async fn browser_front(&self, id: &str) -> Result<(), AgentError> {
         match self.store.agent(id)? {
-            Some(row) if row.deleted.is_none() => {}
-            _ => return Err(AgentError::NotFound),
+            Some(row) if row.deleted.is_none() => self.session_front(&row.home_session, None).await,
+            _ => Err(AgentError::NotFound),
         }
-        let cdp = self.cdp_for(id)?;
+    }
+
+    /// Brings a conversation's window to the front of the screen, for Take
+    /// over: its agent's Chrome (each agent has its own, so the one in front
+    /// may be another's), at the tab an Action needed card of its kept
+    /// (`action`), else the conversation's own window, else its agent's tab.
+    pub async fn session_front(&self, session: &str, action: Option<&str>) -> Result<(), AgentError> {
+        let row = match self.store.session(session)? {
+            Some(row) if row.deleted.is_none() => row,
+            _ => return Err(AgentError::NotFound),
+        };
+        let cdp = self.cdp_for(&row.agent)?;
         let pages = cdp
             .pages()
             .await
             .map_err(|err| AgentError::Unavailable(format!("its browser isn't answering: {err:#}")))?;
-        let remembered = self.store.setting(&crate::agent::tab_setting(id))?;
-        let target = pages
-            .iter()
-            .find(|page| Some(&page.id) == remembered.as_ref())
-            .or_else(|| pages.first())
-            .map(|page| page.id.clone());
+        let kept = action
+            .and_then(|id| self.store.action(id).ok().flatten())
+            .filter(|card| self.session_of(&card.run).as_deref() == Some(session))
+            .and_then(|card| card.card["tab"].as_str().map(String::from));
+        let own = if session == self.home_session(&row.agent) {
+            self.store.setting(&crate::agent::tab_setting(&row.agent))?
+        } else {
+            row.tab_target.clone()
+        };
+        let target = [kept, own]
+            .into_iter()
+            .flatten()
+            .find(|id| pages.iter().any(|page| &page.id == id))
+            .or_else(|| pages.first().map(|page| page.id.clone()));
         match target {
             Some(target) => cdp.activate(&target).await.map_err(AgentError::Failed),
             None => {
@@ -554,16 +581,22 @@ mod tests {
     use super::*;
     use crate::memory;
 
-    /// Stand-ins for slots' Chromes: on ports base+1.., each answers
-    /// DevTools' `/json/version` (and any other request) with 200. Returns
-    /// the base URL (CDP_URL) and the servers' tasks.
-    async fn fake_chromes(slots: u16) -> (String, Vec<tokio::task::JoinHandle<()>>) {
+    /// What the fake Chromes were asked to bring to the front: "<n>:<tab>",
+    /// n being 0 for the main agent's Chrome and the slot for an agent's.
+    type Activated = Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// Stand-ins for the desktop's Chromes: the main agent's on the base
+    /// port (CDP_URL), each slot's on the base port + its number. Each lists
+    /// two tabs ("tab-<n>-a", "tab-<n>-b"), records what it's asked to
+    /// activate, and answers DevTools' `/json/version`.
+    async fn fake_chromes(slots: u16) -> (String, Vec<tokio::task::JoinHandle<()>>, Activated) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let activated: Activated = Default::default();
         'retry: for _ in 0..50 {
             let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base = first.local_addr().unwrap().port() - 1;
+            let base = first.local_addr().unwrap().port();
             let mut listeners = vec![first];
-            for slot in 2..=slots {
+            for slot in 1..=slots {
                 match tokio::net::TcpListener::bind(("127.0.0.1", base + slot)).await {
                     Ok(listener) => listeners.push(listener),
                     Err(_) => continue 'retry,
@@ -571,13 +604,25 @@ mod tests {
             }
             let servers = listeners
                 .into_iter()
-                .map(|listener| {
+                .enumerate()
+                .map(|(n, listener)| {
+                    let activated = activated.clone();
                     tokio::spawn(async move {
                         while let Ok((mut stream, _)) = listener.accept().await {
+                            let activated = activated.clone();
                             tokio::spawn(async move {
                                 let mut request = [0u8; 2048];
-                                let _ = stream.read(&mut request).await;
-                                let body = r#"{"Browser":"FakeChrome/1"}"#;
+                                let read = stream.read(&mut request).await.unwrap_or(0);
+                                let text = String::from_utf8_lossy(&request[..read]).to_string();
+                                let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
+                                let body = if path == "/json/list" {
+                                    format!(r#"[{{"id":"tab-{n}-a","type":"page","url":"about:blank"}},{{"id":"tab-{n}-b","type":"page","url":"about:blank"}}]"#)
+                                } else if let Some(tab) = path.strip_prefix("/json/activate/") {
+                                    activated.lock().unwrap().push(format!("{n}:{tab}"));
+                                    "Target activated".to_string()
+                                } else {
+                                    r#"{"Browser":"FakeChrome/1"}"#.to_string()
+                                };
                                 let reply = format!(
                                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                                     body.len()
@@ -588,25 +633,71 @@ mod tests {
                     })
                 })
                 .collect();
-            return (format!("http://127.0.0.1:{base}"), servers);
+            return (format!("http://127.0.0.1:{base}"), servers, activated);
         }
         panic!("no free ports for the fake Chromes");
     }
 
-    /// A test agent whose CDP_URL has `slots` slots' Chromes answering.
-    async fn with_slots(slots: u16) -> (Arc<Agent>, std::path::PathBuf, Vec<tokio::task::JoinHandle<()>>) {
-        let (base, servers) = fake_chromes(slots).await;
+    /// A test agent whose CDP_URL has the main agent's Chrome and `slots`
+    /// slots' Chromes answering.
+    async fn with_slots(
+        slots: u16,
+    ) -> (
+        Arc<Agent>,
+        std::path::PathBuf,
+        Vec<tokio::task::JoinHandle<()>>,
+        Activated,
+    ) {
+        let (base, servers, activated) = fake_chromes(slots).await;
         let (agent, dir) = crate::agent::test_agent();
         let mut cfg = agent.cfg.clone();
         cfg.cdp_url = base;
         cfg.agent_slots = slots as usize;
         drop(agent);
-        (Arc::new(Agent::new(cfg).unwrap()), dir, servers)
+        (Arc::new(Agent::new(cfg).unwrap()), dir, servers, activated)
+    }
+
+    #[tokio::test]
+    async fn take_over_brings_the_conversations_own_chrome_and_tab_forward() {
+        let (agent, dir, _servers, activated) = with_slots(1).await;
+        let research = agent.create_agent("Research", "teal", "", None).await.unwrap();
+        let (id, home) = (
+            research["id"].as_str().unwrap(),
+            research["home_session"].as_str().unwrap(),
+        );
+        let taken = || std::mem::take(&mut *activated.lock().unwrap());
+        // The main agent's conversation: its Chrome (0), at the tab it works in.
+        agent.store.set_setting("tab_target", "tab-0-b").unwrap();
+        agent.session_front(MAIN, None).await.unwrap();
+        assert_eq!(taken(), ["0:tab-0-b"]);
+        // Research's own conversation: its Chrome (slot 1), at its tab.
+        agent
+            .store
+            .set_setting(&crate::agent::tab_setting(id), "tab-1-b")
+            .unwrap();
+        agent.session_front(home, None).await.unwrap();
+        assert_eq!(taken(), ["1:tab-1-b"]);
+        // Open browser: the same.
+        agent.browser_front(id).await.unwrap();
+        assert_eq!(taken(), ["1:tab-1-b"]);
+        // Another of its conversations: its own window; a tab that's gone, the first.
+        let other = agent.create_session_in(id, None, None).unwrap();
+        let other = other["id"].as_str().unwrap();
+        agent.store.set_session_tab(other, Some("tab-1-a")).unwrap();
+        agent.session_front(other, None).await.unwrap();
+        agent.store.set_session_tab(other, Some("closed")).unwrap();
+        agent.session_front(other, None).await.unwrap();
+        assert_eq!(taken(), ["1:tab-1-a", "1:tab-1-a"]);
+        assert!(matches!(
+            agent.session_front("nope", None).await,
+            Err(AgentError::NotFound)
+        ));
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
     async fn an_agent_has_its_own_conversations_memory_schedules_keys_and_chrome() {
-        let (agent, dir, _servers) = with_slots(2).await;
+        let (agent, dir, _servers, _) = with_slots(2).await;
         let research = agent
             .create_agent(
                 "Research",
@@ -733,7 +824,12 @@ mod tests {
         );
 
         // The list: the main agent first, the slots left.
-        let list = agent.agents_view().await.unwrap();
+        let list = agent.agents_view(false).await.unwrap();
+        assert!(list["agents"][1]["browser"].is_null(), "not asked");
+        assert_eq!(
+            agent.agents_view(true).await.unwrap()["agents"][1]["browser"],
+            "up"
+        );
         assert_eq!(list["agents"][0]["id"], MAIN);
         assert_eq!(list["agents"][1]["name"], "Research");
         assert_eq!(list["slots"], json!({"total": 2, "free": 1}));

@@ -104,6 +104,8 @@ export function mountChat(store, view, { openDesktop, openKeys }) {
     updateWorking();
     // Suggestions only where they can be sent: not in an archived conversation.
     empty.hidden = items.length > 0 || queued.length > 0 || store.busy || store.currentSession?.archived === true;
+    const named = store.agent !== "main" ? store.currentAgent : null;
+    empty.querySelector("h2").textContent = named ? `What should ${named.name} do?` : "What should your agent do?";
     older.hidden = !store.hasOlder;
 
     // An empty chat holds the suggestions: it reads from its top.
@@ -958,7 +960,10 @@ function mountComposer(store, view, { openKeys, onSent }) {
     const label = store.stopping ? "Stopping" : queued ? `Stop, and drop ${queuedWords(queued)}` : "Stop";
     stop.setAttribute("aria-label", label);
     stop.title = label;
-    input.placeholder = busy && !older ? "Queue a message for after this" : "Ask your agent";
+    // An agent the person made goes by its name (docs/project-agents.md).
+    const agent = store.agent !== "main" ? store.currentAgent : null;
+    input.placeholder = busy && !older ? "Queue a message for after this" : agent ? `Ask ${agent.name}` : "Ask your agent";
+    input.setAttribute("aria-label", agent ? `Message to ${agent.name}` : "Message to your agent");
     // An archived conversation takes no messages until it's back in the list.
     const archived = store.currentSession?.archived === true;
     archivedNote.hidden = !archived;

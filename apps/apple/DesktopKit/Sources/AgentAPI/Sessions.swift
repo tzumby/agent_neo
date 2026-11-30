@@ -33,6 +33,8 @@ public struct AgentSession: Decodable, Sendable, Equatable, Identifiable, Hashab
     public let queued: [QueuedMessage]
     /// Its newest history entry, redacted.
     public let last: Entry?
+    /// The agent it's a conversation of (agentd 0.29; `main` before).
+    public let agent: String
 
     public struct Entry: Decodable, Sendable, Equatable, Hashable {
         public let role: String
@@ -57,13 +59,14 @@ public struct AgentSession: Decodable, Sendable, Equatable, Identifiable, Hashab
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, title, created, updated, archived, state, queued, last
+        case id, title, created, updated, archived, state, queued, last, agent
         case needsYou = "needs_you"
     }
 
     public init(
         id: String, title: String, created: Date = .now, updated: Date = .now, archived: Bool = false,
-        state: State = .idle, needsYou: String? = nil, queued: [QueuedMessage] = [], last: Entry? = nil
+        state: State = .idle, needsYou: String? = nil, queued: [QueuedMessage] = [], last: Entry? = nil,
+        agent: String = AgentSession.main
     ) {
         self.id = id
         self.title = title
@@ -74,6 +77,7 @@ public struct AgentSession: Decodable, Sendable, Equatable, Identifiable, Hashab
         self.needsYou = needsYou
         self.queued = queued
         self.last = last
+        self.agent = agent
     }
 
     public init(from decoder: any Decoder) throws {
@@ -89,6 +93,7 @@ public struct AgentSession: Decodable, Sendable, Equatable, Identifiable, Hashab
         needsYou = try c.decodeIfPresent(String.self, forKey: .needsYou)
         queued = try c.decodeIfPresent([QueuedMessage].self, forKey: .queued) ?? []
         last = try c.decodeIfPresent(Entry.self, forKey: .last)
+        agent = try c.decodeIfPresent(String.self, forKey: .agent) ?? AgentSession.main
     }
 
     /// Its title, or "New conversation" before the first message.
@@ -239,7 +244,7 @@ extension AgentClient {
     /// archived ones instead. agentd before 0.16.0 answers 404.
     public func sessions(archived: Bool = false) async throws -> SessionList {
         let url = baseURL.appending(path: "/api/v1/sessions")
-            .appending(queryItems: archived ? [URLQueryItem(name: "archived", value: "1")] : [])
+            .adding((archived ? [URLQueryItem(name: "archived", value: "1")] : []) + agentQuery)
         let (data, response) = try await session.data(from: url)
         try Self.check(response, data)
         return try JSONDecoder().decode(SessionList.self, from: data)
@@ -250,10 +255,13 @@ extension AgentClient {
         try await get("/api/v1/sessions/\(id)")
     }
 
-    /// A new, empty conversation.
+    /// A new, empty conversation (of the agent this client is scoped to).
     public func createSession(title: String? = nil) async throws -> AgentSession {
-        struct Body: Encodable { let title: String? }
-        return try await post("/api/v1/sessions", body: Body(title: title))
+        struct Body: Encodable {
+            let title: String?
+            let agent: String?
+        }
+        return try await post("/api/v1/sessions", body: Body(title: title, agent: agent))
     }
 
     /// Renames, archives or unarchives it. 409 when archiving one that's

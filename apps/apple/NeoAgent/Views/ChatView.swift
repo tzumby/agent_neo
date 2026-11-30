@@ -177,7 +177,7 @@ struct ChatView: View {
                 Composer(
                     text: Bindable(conversation).draft, busy: conversation.busy, stopping: conversation.stopping,
                     canSend: store.connection == .live, queues: conversations, focus: $composing,
-                    onSend: { send(conversation.draft) }, onStop: stop
+                    agentName: agentName, onSend: { send(conversation.draft) }, onStop: stop
                 ) {
                     DesktopMenu(store: store, client: client, desktopName: desktopName)
                 } trailing: {
@@ -419,8 +419,18 @@ struct ChatView: View {
     /// What agentd last said about this conversation.
     private var listing: AgentSession? { store.session(conversation.id) }
 
-    /// The conversation's title.
-    private var title: String { listing?.displayTitle ?? "Conversation" }
+    /// An agent the user made goes by its name (docs/project-agents.md); nil
+    /// for the main agent.
+    private var agentName: String? {
+        store.agent == AgentInfo.main ? nil : store.currentAgent?.name
+    }
+
+    /// The conversation's title: an agent's own conversation, the agent's
+    /// name (renamed since, too).
+    private var title: String {
+        if let agent = store.currentAgent, !agent.isMain, agent.homeSession == conversation.id { return agent.name }
+        return listing?.displayTitle ?? "Conversation"
+    }
 
     private func title(of id: String) -> String? { store.session(id)?.displayTitle }
 
@@ -490,6 +500,10 @@ struct ChatView: View {
     /// Opens the take-over view, for an Action needed card or just to look:
     /// full screen on the iPhone, its own window on the Mac.
     private func openDesktop(for actionID: String?) {
+        // Each agent has its own Chrome, and another's may be in front: this
+        // conversation's comes forward, at the card's tab (an older desktop answers 404).
+        let id = conversation.id
+        Task { try? await client.sessionBrowserFront(id, action: actionID) }
         #if os(iOS)
             takeOver = TakeOverRequest(actionID: actionID)
         #else
@@ -552,6 +566,8 @@ private struct Composer<Leading: View, Trailing: View>: View {
     /// Sending while it works queues the message (an older desktop refuses it).
     let queues: Bool
     var focus: FocusState<Bool>.Binding
+    /// The agent the user made that this chat is with (nil: the main agent).
+    let agentName: String?
     let onSend: () -> Void
     let onStop: () -> Void
     @ViewBuilder let leading: Leading
@@ -564,7 +580,7 @@ private struct Composer<Leading: View, Trailing: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            TextField(busy && queues ? "Queue a message" : "Ask your desktop", text: $text, axis: .vertical)
+            TextField(busy && queues ? "Queue a message" : agentName.map { "Ask \($0)" } ?? "Ask your desktop", text: $text, axis: .vertical)
                 .lineLimit(1...8)
                 .focused(focus)
                 .textFieldStyle(.plain)

@@ -4,7 +4,9 @@
 card, saves a key, approves a plan once, follows a task's plan, stops a task the supervisor finds
 stuck and opens each page; then queues messages behind a task, works in a
 second conversation beside main, renames, archives and deletes it, and sets
-a monthly budget (docs/conversations-and-usage.md). Prints a line per check;
+a monthly budget (docs/conversations-and-usage.md); then makes an agent,
+works with it apart from the main agent, finds its card under Needs you,
+renames and deletes it (docs/project-agents.md). Prints a line per check;
 exits 1 if one fails. Screenshots go to the folder given (default: the
 current one).
 
@@ -25,7 +27,8 @@ import websockets
 
 APP = "http://127.0.0.1:8088/"
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-PORT = 9334
+# Clear of web-dev's Chromes: the main agent's on 9333, the agents' slots on 9334 and up.
+PORT = 9350
 
 
 class Page:
@@ -375,6 +378,7 @@ async def main(out):
             await p.js(f"({set_theme})('light')")
             p.check(await p.js("document.querySelector('.settings-group select') === null || true"), "settings render")
             await conversations(p, out)
+            await agents(p, out)
             return p.failed
     finally:
         chrome.terminate()
@@ -550,6 +554,110 @@ async def conversations(p, out):
     done = "Done after a checkpoint. Looking back found: my earlier reading."
     p.check(await p.until(f"[...document.querySelectorAll('#view-chat .row-agent')].some(r => r.textContent.includes({json.dumps(done)}))", 40),
             "a long task is shortened at a checkpoint and carries on from its notes")
+
+
+async def agents(p, out):
+    """Agents the person makes (agentd 0.29, docs/project-agents.md); skipped
+    on an older agentd or a desktop with no room for them."""
+    listed = await p.js("fetch('/api/v1/agents').then(r => r.ok ? r.json() : null)")
+    if not listed or not listed["slots"]["total"]:
+        print("  skip  agents: this agentd has none, or no slots (AGENT_SLOTS)")
+        return
+    if listed["slots"]["free"] < 1:
+        print("  skip  agents: every slot is in use")
+        return
+
+    async def send(text):
+        await p.js(f"""(() => {{ const t = document.querySelector('.composer textarea');
+            t.value = {json.dumps(text)}; t.dispatchEvent(new Event('input')); }})()""")
+        await p.js("document.querySelector('.composer .send').click()")
+
+    rows = "[...document.querySelectorAll('#view-chat .rows > li')].map(r => r.textContent).join(' ')"
+    switcher = "[...document.querySelectorAll('#agents .agent-name')].map(n => n.textContent)"
+
+    await p.js("location.hash = '#/chat'")
+    p.check(await p.until("!document.querySelector('#agents').hidden", 10), "agents: the switcher shows, with room for them")
+    p.check((await p.js(switcher))[0] == "Main agent", "…the main agent first")
+
+    # New agent: a name, a colour, what it's for.
+    await p.js("document.querySelector('#agents .agent-new').click()")
+    p.check(await p.until("!document.querySelector('#view-new-agent').hidden && !!document.querySelector('.agent-form')", 5),
+            "New agent opens its form, with the slots left")
+    await p.js("""(() => { const f = document.querySelector('#view-new-agent form');
+        const [name, purpose] = f.querySelectorAll('input.field');
+        name.value = 'Research'; purpose.value = 'Market research for Acme';
+        f.querySelector('input[value="teal"]').click(); f.querySelector('button[type=submit]').click(); })()""")
+    p.check(await p.until("document.querySelector('#view-title').textContent === 'Research' && !document.querySelector('#view-chat').hidden", 30),
+            "…and makes it: its own conversation opens")
+    made = await p.js("fetch('/api/v1/agents').then(r => r.json()).then(d => d.agents.find(a => a.name === 'Research'))")
+    p.check(bool(made) and made["color"] == "teal" and made["purpose"] == "Market research for Acme", "…with its colour and what it's for")
+    agent, home = made["id"], made["home_session"]
+    p.check(await p.js("document.querySelector('.composer textarea').placeholder") == "Ask Research", "…and its chat asks it by name")
+    p.check(await p.js("document.querySelector('#agents [aria-current] .agent-name').textContent") == "Research", "…marked in the switcher")
+    await p.shot(f"{out}/smoke-agent-new.png")
+
+    # Its work is its own: not in the main agent's chat, list, or keys.
+    await send("What's on Acme's pricing page?")
+    p.check(await p.until(f"{rows}.includes(\"What's on Acme's pricing page?\") && document.querySelectorAll('#view-chat .row-agent').length > 0", 20),
+            "it answers in its own conversation")
+    await p.until(f"fetch('/api/v1/sessions/{home}').then(r => r.json()).then(s => s.state === 'idle')", 20)
+    await p.js("location.hash = '#/chats'")
+    p.check(await p.until("[...document.querySelectorAll('#view-chats .chat-title')].map(t => t.textContent).join() === 'Research'", 10),
+            "Conversations lists its own, and none of the main agent's")
+    await p.js("location.hash = '#/keys'")
+    await p.until("!!document.querySelector('#view-keys .key-form')", 10)
+    await p.js("""(() => { const f = document.querySelector('#view-keys .key-form');
+        const [label, name, value] = f.querySelectorAll('input');
+        label.value = 'Acme API key'; name.value = 'ACME_API_KEY'; value.value = 'acme_live_0123456789abcdef';
+        f.querySelector('button[type=submit]').click(); })()""")
+    p.check(await p.until("[...document.querySelectorAll('#view-keys .list .strong')].some(e => e.textContent === 'Acme API key')", 10),
+            "a key saved on its Keys page")
+    p.check(await p.js(f"fetch('/api/v1/secrets?agent={agent}').then(r => r.json()).then(d => d.secrets.map(s => s.name).join())") == "ACME_API_KEY",
+            "…is its key")
+    await p.js("[...document.querySelectorAll('#agents .agent-link')].find(a => a.textContent.includes('Main agent')).click()")
+    p.check(await p.until("!document.querySelector('#view-chat').hidden && document.querySelector('.composer textarea').placeholder === 'Ask your agent'", 10),
+            "the switcher goes back to the main agent")
+    p.check(not await p.js(f"{rows}.includes(\"Acme's pricing page\")"), "…whose chat doesn't have Research's messages")
+    p.check(await p.js("fetch('/api/v1/secrets').then(r => r.json()).then(d => !d.secrets.some(s => s.name === 'ACME_API_KEY'))"),
+            "…nor its key")
+
+    # Needs you: its card, from wherever you are.
+    await p.js(f"location.hash = '#/chat/{home}'")
+    await p.until("document.querySelector('.composer textarea').placeholder === 'Ask Research'", 10)
+    await send("write a message")
+    p.check(await p.until("!document.querySelector('#nav-needs-badge').hidden", 20), "a card of its: Needs you has a badge")
+    await p.js("location.hash = '#/chat'")
+    await p.js("location.hash = '#/needs'")
+    p.check(await p.until("[...document.querySelectorAll('#view-needs .page-h2')].some(h => h.textContent === 'Research')", 10),
+            "…and lists the card under Research")
+    await p.shot(f"{out}/smoke-agent-needs.png")
+    await p.js("document.querySelector('#view-needs .list-actions a').click()")
+    p.check(await p.until("document.querySelector('#view-title').textContent === 'Research' && !document.querySelector('#view-chat').hidden", 10),
+            "…which opens its conversation")
+    await p.until("[...document.querySelectorAll('#view-chat button')].some(b => b.textContent === 'Deny')", 10)
+    await p.js("[...document.querySelectorAll('#view-chat button')].find(b => b.textContent === 'Deny').click()")
+    p.check(await p.until(f"fetch('/api/v1/sessions/{home}').then(r => r.json()).then(s => s.state === 'idle')", 20),
+            "…where it's answered")
+    p.check(await p.until("document.querySelector('#nav-needs-badge').hidden && !document.querySelector('#agents .agent-badge.is-needs')", 10),
+            "…and its badge goes")
+
+    # Its page: renamed, and deleted with its name typed.
+    await p.js("location.hash = '#/agent'")
+    p.check(await p.until("!document.querySelector('#view-agent').hidden && document.querySelector('#view-title').textContent === 'Research'", 10),
+            "About this agent: its page")
+    p.check(await p.until("document.querySelector('#view-agent').textContent.includes('Chrome is running')", 10),
+            "…says its Chrome is running")
+    await p.shot(f"{out}/smoke-agent-page.png")
+    await p.js("""(() => { const f = document.querySelectorAll('#view-agent form')[0];
+        f.querySelector('input.field').value = 'Market research'; f.querySelector('button[type=submit]').click(); })()""")
+    p.check(await p.until(f"{switcher}.includes('Market research')", 10), "…renamed, in the switcher too")
+    await p.js("""(() => { const f = document.querySelectorAll('#view-agent form')[1];
+        const input = f.querySelector('input'); input.value = 'market research'; input.dispatchEvent(new Event('input'));
+        f.querySelector('button[type=submit]').click(); })()""")
+    p.check(await p.until(f"!{switcher}.includes('Market research') && !document.querySelector('#view-chat').hidden", 15),
+            "…deleted with its name typed: off the switcher, back to the main agent's chat")
+    gone = await p.js(f"fetch('/api/v1/sessions?agent={agent}').then(r => r.status)")
+    p.check(gone == 404, "…and its conversations with it")
 
 
 if __name__ == "__main__":

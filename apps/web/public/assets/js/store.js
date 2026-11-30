@@ -4,6 +4,7 @@
 // to its conversation by `session`; reconnecting and resuming after it. Keeps
 // the conversation list, and sends the person's commands.
 
+import { agentHomedAt, homeOf } from "./agents.js";
 import { ApiError, stream } from "./api.js";
 import { MAIN, refetchesSessions, sessionOf } from "./conversations.js";
 import { KINDS, Timeline } from "./timeline.js";
@@ -19,7 +20,9 @@ const CHANGES_STATUS = [
   "message.queued", "message.unqueued", "budget.alert",
 ];
 const LIST_KINDS = ["session.created", "session.updated", "session.deleted"];
-const STREAMED = [...new Set([...KINDS, ...CHANGES_STATUS, ...LIST_KINDS])];
+// Agents the person makes (docs/project-agents.md).
+const AGENT_KINDS = ["agent.created", "agent.updated", "agent.deleted"];
+const STREAMED = [...new Set([...KINDS, ...CHANGES_STATUS, ...LIST_KINDS, ...AGENT_KINDS])];
 
 /** One conversation: its events loaded so far, and the timeline they make. */
 export class Conversation {
@@ -108,6 +111,19 @@ export class Store {
     this.statusPending = false;
     this.sessionsTimer = null;
     this.sessionsTicket = 0;
+    // The agent on screen: the one whose conversation is open. Its
+    // conversations make the list; its schedules and keys, their pages.
+    this.agent = MAIN;
+    // Every agent, the main agent first, and the desktop's room for more
+    // ({total, free}). false: a desktop from before agents.
+    this.agents = [];
+    this.slots = null;
+    this.agentsSupported = null;
+    this.agentsTimer = null;
+    this.agentsTicket = 0;
+    // Every agent's open cards, once Needs you has been opened.
+    this.pending = null;
+    this.pendingTimer = null;
   }
 
   /** fn(store) after every change. */
@@ -173,6 +189,15 @@ export class Store {
     return this.sessionInfo(this.currentId);
   }
 
+  agentInfo(id) {
+    return this.agents.find((a) => a.id === id) || null;
+  }
+
+  /** The agent on screen, once the list is in (null before, or on an older desktop). */
+  get currentAgent() {
+    return this.agentInfo(this.agent);
+  }
+
   /** A conversation's queued messages, oldest first (the current one's by default). */
   queue(conversation = this.conversation) {
     const listed = this.sessionInfo(conversation.id)?.queued;
@@ -184,6 +209,7 @@ export class Store {
     const next = this.sessionsSupported === false ? MAIN : id || MAIN;
     if (next === this.currentId && this.conversations.has(next)) return;
     this.currentId = next;
+    this.followAgent(next);
     const conversation = this.conversationFor(next);
     if (this.ready) {
       this.ensureLoaded(conversation).catch(() => {}); // offline: run() loads it once back
@@ -200,6 +226,8 @@ export class Store {
       try {
         this.status = await this.api.status();
         // Every (re)connect: the desktop may have been updated meanwhile.
+        await this.loadAgents();
+        this.followAgent(this.currentId);
         await this.loadSessions();
         this.ready = true;
         this.connection = "live";
@@ -230,11 +258,18 @@ export class Store {
         this.conversations.get(id)?.receive(event);
       }
     }
+    if (kind === "agent.deleted") this.agentGone(event.data?.id);
+    if (kind.startsWith("agent.")) this.refreshAgents();
     if (kind === "session.deleted") this.forget(event.data?.id);
     if (kind === "budget.alert") this.budgetAlert(event.data || {});
     if (kind.startsWith("session.")) this.archivedStale = true;
     if (CHANGES_STATUS.includes(kind)) this.refreshStatus();
-    if (refetchesSessions(kind)) this.refreshSessions();
+    if (refetchesSessions(kind)) {
+      this.refreshSessions();
+      // Their badges in the switcher.
+      if (this.agents.length > 1) this.refreshAgents();
+    }
+    if (this.pending !== null && /^(approval\.|action|task\.finished$|session\.deleted$)/.test(kind)) this.refreshPending();
     this.changed();
   }
 
@@ -347,15 +382,17 @@ export class Store {
   /** GET /sessions: the list, and whether this desktop has conversations at all. */
   async loadSessions() {
     const ticket = ++this.sessionsTicket;
+    const agent = this.agent;
     let list;
     try {
-      list = await this.api.sessions();
+      list = await this.api.sessions(false, agent);
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) this.useOneConversation();
       // Anything else: the list stays as it was, and the next event tries again.
       return;
     }
-    if (ticket !== this.sessionsTicket) return; // a newer answer is on its way
+    // A newer answer is on its way, or it's another agent's list now.
+    if (ticket !== this.sessionsTicket || agent !== this.agent) return;
     if (this.sessionsSupported === false) {
       // Updated while open: main's events were the whole log's, so start over.
       this.conversations.clear();
@@ -394,8 +431,10 @@ export class Store {
 
   async loadArchived() {
     this.archivedStale = false;
+    const agent = this.agent;
     try {
-      const list = await this.api.sessions(true);
+      const list = await this.api.sessions(true, agent);
+      if (agent !== this.agent) return;
       this.archived = Array.isArray(list?.sessions) ? list.sessions : [];
     } catch (error) {
       this.archived = this.archived || [];
@@ -408,7 +447,10 @@ export class Store {
   async lookUp(id) {
     if (this.sessionsSupported !== true || this.sessions.some((s) => s.id === id)) return;
     try {
-      this.looked.set(id, await this.api.getSession(id));
+      const info = await this.api.getSession(id);
+      this.looked.set(id, info);
+      // Another agent's conversation (a link, a notification): to that agent.
+      if (id === this.currentId && typeof info?.agent === "string") this.useAgent(info.agent);
       this.changed();
     } catch (error) {
       if (error instanceof ApiError && error.status === 404 && id !== MAIN) this.forget(id);
@@ -424,7 +466,7 @@ export class Store {
     this.conversations.delete(id);
     if (this.currentId === id) {
       if (!quiet) this.notice("That conversation was deleted.");
-      this.open(MAIN);
+      this.open(homeOf(this.currentAgent));
     }
     this.changed();
   }
@@ -441,7 +483,7 @@ export class Store {
   /** A new, empty conversation; null if the desktop refused. */
   async createSession() {
     try {
-      const session = await this.api.createSession();
+      const session = await this.api.createSession(this.agent);
       this.applySession(session);
       return session;
     } catch (error) {
@@ -473,6 +515,124 @@ export class Store {
     }
     this.forget(id, { quiet: true });
     return true;
+  }
+
+  // --- Agents (docs/project-agents.md) ---------------------------------------------
+
+  /** The agent whose conversation `id` is: known from its home, or the list; else lookUp finds out. */
+  followAgent(id) {
+    if (id === MAIN) return this.useAgent(MAIN);
+    const homed = agentHomedAt(this.agents, id);
+    if (homed) return this.useAgent(homed.id);
+    const known = this.sessionInfo(id);
+    if (typeof known?.agent === "string") this.useAgent(known.agent);
+  }
+
+  /** Shows an agent: its conversations in the list (its schedules and keys on their pages). */
+  useAgent(id) {
+    const next = id || MAIN;
+    if (next === this.agent) return;
+    this.agent = next;
+    this.sessions = [];
+    this.archived = null;
+    this.archivedStale = false;
+    if (this.ready) this.loadSessions();
+    this.changed();
+  }
+
+  /** GET /agents; a desktop from before agents answers 404. */
+  async loadAgents() {
+    const ticket = ++this.agentsTicket;
+    let list;
+    try {
+      list = await this.api.agents();
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) {
+        this.agentsSupported = false;
+        this.agents = [];
+        this.slots = null;
+        this.changed();
+      }
+      return;
+    }
+    if (ticket !== this.agentsTicket) return;
+    const before = this.agents;
+    this.agentsSupported = true;
+    this.agents = Array.isArray(list?.agents) ? list.agents : [];
+    this.slots = list?.slots || null;
+    // The agent on screen was deleted meanwhile (on another device, or while offline).
+    const gone = before.some((a) => a.id === this.agent) && !this.agents.some((a) => a.id === this.agent);
+    if (gone) this.agentGone(this.agent);
+    this.changed();
+  }
+
+  /**
+   * The list again, once a burst of events is over: an answered card's
+   * events come one after another, and the badges follow the last.
+   */
+  refreshAgents() {
+    if (this.agentsSupported === false) return;
+    clearTimeout(this.agentsTimer);
+    this.agentsTimer = setTimeout(() => {
+      this.agentsTimer = null;
+      this.loadAgents();
+    }, 300);
+  }
+
+  /** An agent was deleted: off the list, and the main agent instead if it was on screen. */
+  agentGone(id) {
+    if (typeof id !== "string" || id === MAIN) return;
+    this.agents = this.agents.filter((a) => a.id !== id);
+    if (this.agent === id) {
+      this.notice("That agent was deleted.");
+      this.open(MAIN);
+    }
+    this.changed();
+  }
+
+  /** A new agent; it answers with the agent, or throws with agentd's words. */
+  async createAgent(fields) {
+    const made = await this.api.createAgent(fields);
+    this.agents = [...this.agents.filter((a) => a.id !== made.id), made];
+    this.refreshAgents();
+    this.changed();
+    return made;
+  }
+
+  async updateAgent(id, change) {
+    const updated = await this.api.updateAgent(id, change);
+    this.agents = this.agents.map((a) => (a.id === id ? updated : a));
+    this.changed();
+    return updated;
+  }
+
+  /** Deletes an agent (`confirm`: its name as typed); throws with agentd's words. */
+  async deleteAgent(id, confirm) {
+    await this.api.deleteAgent(id, confirm);
+    const wasShown = this.agent === id;
+    this.agents = this.agents.filter((a) => a.id !== id);
+    if (wasShown) this.open(MAIN);
+    this.refreshAgents();
+    this.changed();
+  }
+
+  /** Every agent's open cards, for Needs you. */
+  async loadPending() {
+    try {
+      this.pending = await this.api.pending();
+    } catch (error) {
+      this.pending = this.pending || [];
+      this.notice(`Couldn't load what needs you: ${error.message}`);
+    }
+    this.changed();
+  }
+
+  refreshPending() {
+    if (this.pendingTimer) return;
+    this.pendingTimer = setTimeout(() => {
+      this.pendingTimer = null;
+      this.loadPending();
+    }, 300);
   }
 
   // --- Commands --------------------------------------------------------------

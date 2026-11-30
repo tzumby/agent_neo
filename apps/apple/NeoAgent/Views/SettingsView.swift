@@ -186,12 +186,21 @@ struct SettingsView: View {
                     Text("What the model calls cost, and a monthly budget.").sectionFooter()
                 }
             }
+            // The agent on screen's own (docs/project-agents.md).
+            let scoped = client.scoped(to: store.agent)
+            let agent = store.agent == AgentInfo.main ? nil : store.currentAgent
             Section {
-                NavigationLink("Memory") { MemoryView(client: client) }
-                NavigationLink("Schedules") { SchedulesView(client: client) }
-                NavigationLink("Keys & tokens") { SecretsView(client: client) }
+                NavigationLink("Memory") { MemoryView(client: scoped) }
+                NavigationLink("Schedules") { SchedulesView(client: scoped) }
+                NavigationLink("Keys & tokens") { SecretsView(client: scoped) }
+            } header: {
+                if let agent { Text(agent.name) }
             } footer: {
-                Text("What the agent remembers between conversations, the tasks it runs on its own, and the keys it can use without seeing them.").sectionFooter()
+                if let agent {
+                    Text("What \(agent.name) remembers between its conversations, the tasks it runs on its own, and the keys it can use without seeing them: its own, apart from the main agent's and the other agents'.").sectionFooter()
+                } else {
+                    Text("What the agent remembers between conversations, the tasks it runs on its own, and the keys it can use without seeing them.").sectionFooter()
+                }
             }
             Section {
                 Picker("Appearance", selection: $appearance) {

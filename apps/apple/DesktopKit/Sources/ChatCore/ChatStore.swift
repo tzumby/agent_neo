@@ -39,6 +39,22 @@ public final class ChatStore {
     /// The conversation on screen, remembered on this device.
     public private(set) var selected: String
 
+    /// The desktop has agents the user makes (agentd 0.29,
+    /// docs/project-agents.md). false: an older one. nil until it answers.
+    public private(set) var agentsAvailable: Bool?
+    /// Every agent, the main agent first.
+    public private(set) var agents: [AgentInfo] = []
+    /// The desktop's room for agents.
+    public private(set) var slots: AgentList.Slots?
+    /// The agent on screen: the one whose conversation is selected. The list
+    /// is its conversations; Memory, Schedules and Keys are its own.
+    public private(set) var agent: String = AgentInfo.main
+    /// Every agent's open cards, once asked for (`loadPending`).
+    public private(set) var pending: [PendingCard]?
+    /// The desktop, once `run` has it: changing agents fetches the new one's list.
+    @ObservationIgnored private var client: AgentClient?
+    @ObservationIgnored private var agentsGeneration = 0
+
     /// Each conversation's chat, made the first time it's asked for. A
     /// cache, so not observed (each one is).
     @ObservationIgnored private var conversations: [String: Conversation] = [:]
@@ -70,9 +86,12 @@ public final class ChatStore {
     /// Conversations created, renamed, archived or deleted; the budget alerts.
     static let listKinds: Set<String> = ["session.created", "session.updated", "session.deleted", "budget.alert"]
 
+    /// Agents made, changed and deleted (docs/project-agents.md).
+    static let agentKinds: Set<String> = ["agent.created", "agent.updated", "agent.deleted"]
+
     /// What the live stream asks for: the chat, what changes the status, and
-    /// what changes the list of conversations.
-    static let streamed = ChatTimeline.kinds.union(changesStatus).union(listKinds)
+    /// what changes the list of conversations or of agents.
+    static let streamed = ChatTimeline.kinds.union(changesStatus).union(listKinds).union(agentKinds)
 
     /// Events after which the list is worth fetching again: its states,
     /// queues and last messages change with them (rather than being worked
@@ -132,11 +151,13 @@ public final class ChatStore {
         sessions.first { $0.id == id } ?? archived?.first { $0.id == id } ?? unlisted[id]
     }
 
-    /// Shows a conversation, and remembers it for the next launch.
+    /// Shows a conversation, and remembers it for the next launch. Another
+    /// agent's conversation shows that agent.
     public func select(_ id: String) {
         guard conversationsAvailable != false, id != selected else { return }
         selected = id
         if let rememberedKey { UserDefaults.standard.set(id, forKey: rememberedKey) }
+        follow(id)
     }
 
     /// An Action needed card, in whichever conversation has it (for the take-over view).
@@ -162,8 +183,11 @@ public final class ChatStore {
             connection = .connecting
             do {
                 status = try await client.status()
+                self.client = client
                 // The desktop answered; a quiet chat may not send an event for a while.
                 connection = .live
+                await refreshAgents(client: client)
+                follow(selected)
                 // First, so pages are asked for with or without a conversation.
                 try await refreshList(client: client)
                 try await load(current, client: client)
@@ -171,6 +195,7 @@ public final class ChatStore {
                     guard event.seq > lastSeq else { continue }
                     receive(event)
                     if Self.changesList(event.kind) { listChanged(event.kind, client: client) }
+                    agentEvent(event, client: client)
                     if Self.changesStatus.contains(event.kind) {
                         status = try? await client.status()
                     }
@@ -296,13 +321,136 @@ public final class ChatStore {
         return await load.value
     }
 
+    // MARK: Agents (docs/project-agents.md)
+
+    /// The agent on screen, once the list is in.
+    public var currentAgent: AgentInfo? { agents.first { $0.id == agent } }
+
+    /// The agent whose conversation `id` is: the main agent's main, an
+    /// agent's home, or one in the list; else `checkSelected` asks agentd.
+    private func follow(_ id: String) {
+        // A desktop without agents (or not known yet): everything is the main agent's.
+        guard agentsAvailable == true else { return }
+        if id == AgentSession.main { return use(AgentInfo.main) }
+        if let homed = agents.first(where: { $0.homeSession == id }) { return use(homed.id) }
+        if let known = session(id) { return use(known.agent) }
+        if let client { Task { await checkSelected(client: client) } }
+    }
+
+    /// Shows an agent: its conversations in the list.
+    private func use(_ id: String) {
+        guard id != agent else { return }
+        agent = id
+        sessions = []
+        archived = nil
+        unlisted = unlisted.filter { $0.key == selected }
+        if let client { Task { try? await refreshList(client: client) } }
+    }
+
+    /// Shows an agent: its own conversation.
+    public func show(agent info: AgentInfo) {
+        select(info.homeSession)
+        use(info.id)
+    }
+
+    /// GET /agents. An older desktop (404) has none.
+    public func refreshAgents(client: AgentClient) async {
+        do {
+            let list = try await client.agents()
+            let before = agents
+            if agents != list.agents { agents = list.agents }
+            if slots != list.slots { slots = list.slots }
+            if agentsAvailable != true { agentsAvailable = true }
+            // The agent on screen was deleted meanwhile (on another device, or while away).
+            if before.contains(where: { $0.id == agent }), !list.agents.contains(where: { $0.id == agent }) {
+                gone(agent)
+            }
+        } catch let error as AgentError where error.statusCode == 404 {
+            agentsAvailable = false
+            if !agents.isEmpty { agents = [] }
+            slots = nil
+        } catch {}
+    }
+
+    /// An agent event, or one that changes agents' badges: the list again,
+    /// ~300 ms after the last of a burst; Needs you's cards too, once shown.
+    private func agentEvent(_ event: AgentEvent, client: AgentClient) {
+        guard agentsAvailable == true else { return }
+        let kind = event.kind
+        if kind == "agent.deleted", let id = event.data["id"]?.string { gone(id) }
+        let changesPending = kind.hasPrefix("approval.") || kind.hasPrefix("action") || kind == "task.finished"
+        guard Self.agentKinds.contains(kind) || (Self.changesList(kind) && agents.count > 1) else { return }
+        agentsGeneration += 1
+        let generation = agentsGeneration
+        Task {
+            try? await Task.sleep(for: .milliseconds(300))
+            guard generation == agentsGeneration else { return }
+            await refreshAgents(client: client)
+            if pending != nil, changesPending { await loadPending(client: client) }
+        }
+    }
+
+    /// An agent was deleted: off the list, and the main agent instead if it was on screen.
+    private func gone(_ id: String) {
+        guard id != AgentInfo.main else { return }
+        agents.removeAll { $0.id == id }
+        if agent == id {
+            notice = "That agent was deleted."
+            select(AgentSession.main)
+            use(AgentInfo.main)
+        }
+    }
+
+    /// Makes an agent (it takes a slot and starts its Chrome) and shows it.
+    /// Throws with agentd's words (no slot free, the name taken).
+    @discardableResult
+    public func createAgent(name: String, color: String, purpose: String, client: AgentClient) async throws -> AgentInfo {
+        let made = try await client.createAgent(name: name, color: color, purpose: purpose)
+        if !agents.contains(where: { $0.id == made.id }) { agents.append(made) }
+        show(agent: made)
+        await refreshAgents(client: client)
+        return made
+    }
+
+    public func updateAgent(
+        _ id: String, name: String? = nil, color: String? = nil, purpose: String? = nil, client: AgentClient
+    ) async throws {
+        let updated = try await client.updateAgent(id, name: name, color: color, purpose: purpose)
+        agents = agents.map { $0.id == id ? updated : $0 }
+    }
+
+    /// Deletes an agent (`confirm`: its name, as typed). Throws with agentd's
+    /// words (busy, a wrong name).
+    public func deleteAgent(_ id: String, confirm: String, client: AgentClient) async throws {
+        try await client.deleteAgent(id, confirm: confirm)
+        agents.removeAll { $0.id == id }
+        if agent == id {
+            select(AgentSession.main)
+            use(AgentInfo.main)
+        }
+        await refreshAgents(client: client)
+    }
+
+    /// Every agent's open cards, for Needs you.
+    public func loadPending(client: AgentClient) async {
+        do {
+            let cards = try await client.pending()
+            if pending != cards { pending = cards }
+        } catch {
+            if pending == nil { pending = [] }
+        }
+    }
+
     // MARK: The list
 
     /// The list of conversations, again. An older agentd (404) has only `main`.
     public func refreshList(client: AgentClient) async throws {
+        let agent = self.agent
         let list: SessionList
         do {
-            list = try await client.sessions()
+            list = try await client.scoped(to: agent).sessions()
+            // It's another agent's list by now.
+            guard agent == self.agent else { return }
         } catch let error as AgentError where error.statusCode == 404 {
             conversationsAvailable = false
             if !sessions.isEmpty { sessions = [] }
@@ -330,7 +478,10 @@ public final class ChatStore {
         let id = selected
         guard session(id) == nil else { return }
         do {
-            unlisted[id] = try await client.session(id)
+            let found = try await client.session(id)
+            unlisted[id] = found
+            // Another agent's (a notification's, the one used last): that agent.
+            if selected == id { use(found.agent) }
         } catch let error as AgentError where error.statusCode == 404 {
             if selected == id { select(AgentSession.main) }
         } catch {}
@@ -355,8 +506,10 @@ public final class ChatStore {
 
     /// The archived conversations (for the list's Archived section).
     public func loadArchived(client: AgentClient) async {
+        let agent = self.agent
         do {
-            let list = try await client.sessions(archived: true).sessions
+            let list = try await client.scoped(to: agent).sessions(archived: true).sessions
+            guard agent == self.agent else { return }
             if archived != list { archived = list }
         } catch {
             if archived == nil { archived = [] }
@@ -372,7 +525,7 @@ public final class ChatStore {
             return blank.id
         }
         do {
-            let made = try await client.createSession()
+            let made = try await client.scoped(to: agent).createSession()
             if !sessions.contains(where: { $0.id == made.id }) { sessions.insert(made, at: 0) }
             select(made.id)
             return made.id

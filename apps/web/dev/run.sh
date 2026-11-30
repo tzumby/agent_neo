@@ -13,7 +13,9 @@
 # The desktop view needs a VNC server, so it stays blank here. State is
 # thrown away when this stops; WORK=<dir> keeps it. NO_MODEL_KEY=1 starts
 # agentd with no model key, as a new desktop may: the chat asks for one (any
-# key works here, unless it has "bad" in it).
+# key works here, unless it has "bad" in it). Agents (docs/project-agents.md)
+# each get a headless Chrome of their own on port 9333+N: AGENT_SLOTS=<n>
+# (2 here, 0 for none) says how many can be made.
 set -euo pipefail
 
 cd "$(dirname "$0")/../../.."
@@ -42,10 +44,19 @@ chrome=${CHROME:-"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"}
   --no-first-run --no-default-browser-check --host-resolver-rules="MAP form.test 127.0.0.1:8091" \
   about:blank >/dev/null 2>&1 &
 pids+=($!)
+# Each agent's Chrome: slot N's DevTools on CDP_URL's port + N, a profile
+# (cookie jar) of its own.
+agent_slots=${AGENT_SLOTS:-2}
+for ((slot = 1; slot <= agent_slots; slot++)); do
+  "$chrome" --headless=new --remote-debugging-port=$((9333 + slot)) --user-data-dir="$work/chrome-slot$slot" \
+    --no-first-run --no-default-browser-check --host-resolver-rules="MAP form.test 127.0.0.1:8091" \
+    about:blank >/dev/null 2>&1 &
+  pids+=($!)
+done
 model_key=dev
 [ -z "${NO_MODEL_KEY:-}" ] || model_key=
 env -i PATH="$PATH" HOME="$work/home" LISTEN="unix:$sock" STATE_DIR="$work/state" \
-  CDP_URL=http://127.0.0.1:9333 RUN_AS= WORKDIR="$work" SHELL_TOOL=on POLICY=/nonexistent SKILLS_DIR=/nonexistent \
+  CDP_URL=http://127.0.0.1:9333 AGENT_SLOTS="$agent_slots" RUN_AS= WORKDIR="$work" SHELL_TOOL=on POLICY=/nonexistent SKILLS_DIR=/nonexistent \
   EGRESS_USER_HOSTS="$work/state/allowed-hosts.txt" EGRESS_BASE_HOSTS=".github.com pypi.org" \
   MODEL=zai-org/GLM-5.3 LLM_URL=http://127.0.0.1:8091/v1/chat/completions LLM_API_KEY="$model_key" \
   MEMORY_V2=on DESKTOP_NAME=neo-agent RUST_LOG=agentd=info \

@@ -570,6 +570,16 @@ fn main_session() -> String {
     MAIN.to_string()
 }
 
+/// The setting that remembers an agent's home conversation's tab: `main`'s
+/// is `tab_target`, as before agents.
+pub(crate) fn tab_setting(agent: &str) -> String {
+    if agent == MAIN {
+        "tab_target".to_string()
+    } else {
+        format!("tab_target:{agent}")
+    }
+}
+
 /// When the supervisor last checked on a task, and what it said.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct ReviewClock {
@@ -875,7 +885,11 @@ pub struct Agent {
     pub store: Arc<Store>,
     pub bus: broadcast::Sender<Event>,
     llm: Llm,
+    /// The main agent's Chrome.
     pub(crate) cdp: Cdp,
+    /// Each slot's Chrome, slot 1 first (AGENT_SLOTS; docs/project-agents.md):
+    /// an agent the user created works in its slot's.
+    pub(crate) slot_cdps: Vec<Cdp>,
     policy: Arc<Policy>,
     shell: Shell,
     skills: Skills,
@@ -897,6 +911,8 @@ pub struct Agent {
     access_sync: Mutex<()>,
     /// Budget alerts are checked and recorded one at a time (usage.rs).
     pub(crate) budget_check: Mutex<()>,
+    /// Agents are created, changed and deleted one at a time (agents.rs).
+    pub(crate) agents_changing: tokio::sync::Mutex<()>,
     /// Wakes the scheduler when schedules are added or resumed.
     pub schedules_changed: Notify,
     /// Wakes the effects runner when an effect is enqueued (effects.rs).
@@ -1019,9 +1035,17 @@ impl Agent {
             secrets,
             llm: Llm::new(&cfg)?,
             cdp: Cdp::new(&cfg.cdp_url)?,
+            slot_cdps: (1..=cfg.agent_slots)
+                .map(|slot| {
+                    let url = crate::config::slot_cdp_url(&cfg.cdp_url, slot)
+                        .with_context(|| format!("CDP_URL has no port for slot {slot}"))?;
+                    Cdp::new(&url)
+                })
+                .collect::<Result<_>>()?,
             shell: Shell {
                 run_as: cfg.run_as.clone(),
                 workdir: cfg.workdir.clone(),
+                slot: 0,
             },
             policy,
             skills: Skills::load(&cfg.skills_dir),
@@ -1035,6 +1059,7 @@ impl Agent {
             shell_turn: tokio::sync::RwLock::new(()),
             access_sync: Mutex::new(()),
             budget_check: Mutex::new(()),
+            agents_changing: tokio::sync::Mutex::new(()),
             schedules_changed: Notify::new(),
             effects_changed: Notify::new(),
             step_seqs: Mutex::default(),
@@ -1114,9 +1139,7 @@ impl Agent {
     /// about a task names its conversation (`session`), so the apps can
     /// route it; global kinds never do.
     pub fn emit(&self, kind: &str, mut data: Value) -> Option<i64> {
-        // Every event names its agent: "main" until there are bots.
         if let Some(object) = data.as_object_mut() {
-            object.entry("agent").or_insert_with(|| json!("main"));
             if is_global(kind) {
                 object.remove("session");
             } else if !object.contains_key("session")
@@ -1126,6 +1149,15 @@ impl Agent {
                     .and_then(|task| self.session_of(task))
             {
                 object.insert("session".into(), json!(session));
+            }
+            // Every event names its agent: its conversation's, else the main
+            // agent (a global event names another one itself).
+            if !object.contains_key("agent") {
+                let agent = object
+                    .get("session")
+                    .and_then(Value::as_str)
+                    .map_or_else(main_session, |session| self.session_agent(session));
+                object.insert("agent".into(), json!(agent));
             }
         }
         // No saved key's value reaches the log or the apps.
@@ -1511,6 +1543,72 @@ impl Agent {
             return Some(session.clone());
         }
         self.store.run_session(task).ok().flatten()
+    }
+
+    /// The agent a conversation belongs to (`main` for an unknown one).
+    pub(crate) fn session_agent(&self, session: &str) -> String {
+        self.store
+            .session_agent(session)
+            .ok()
+            .flatten()
+            .unwrap_or_else(main_session)
+    }
+
+    /// The scheduled run in progress, if any.
+    pub(crate) fn background_task(&self) -> Option<String> {
+        self.background.lock().unwrap().as_ref().map(|b| b.task.clone())
+    }
+
+    /// The agent a task works for: its conversation's.
+    pub(crate) fn agent_of(&self, task: &str) -> String {
+        self.session_of(task)
+            .map_or_else(main_session, |session| self.session_agent(&session))
+    }
+
+    /// An agent's home conversation: `main`'s is `main`.
+    pub(crate) fn home_session(&self, agent: &str) -> String {
+        if agent == MAIN {
+            return main_session();
+        }
+        self.store
+            .agent(agent)
+            .ok()
+            .flatten()
+            .map_or_else(main_session, |row| row.home_session)
+    }
+
+    /// The Chrome an agent works in: the main agent's (CDP_URL), or its
+    /// slot's.
+    pub(crate) fn cdp_for(&self, agent: &str) -> Result<Cdp> {
+        if agent == MAIN {
+            return Ok(self.cdp.clone());
+        }
+        let slot = self.slot_of(agent)?;
+        Ok(self.slot_cdps[slot - 1].clone())
+    }
+
+    /// An agent's slot on this desktop (1 to AGENT_SLOTS); the main agent has
+    /// none.
+    pub(crate) fn slot_of(&self, agent: &str) -> Result<usize> {
+        let row = self
+            .store
+            .agent(agent)?
+            .filter(|row| row.deleted.is_none() && row.id != MAIN)
+            .with_context(|| format!("no agent {agent}"))?;
+        let slot = row.slot.with_context(|| format!("{} has no slot", row.name))?;
+        usize::try_from(slot)
+            .ok()
+            .filter(|slot| (1..=self.slot_cdps.len()).contains(slot))
+            .with_context(|| format!("{}'s slot {slot} isn't on this desktop (AGENT_SLOTS)", row.name))
+    }
+
+    /// The shell an agent's commands run in: worker's for the main agent,
+    /// its slot's user's for an agent the user made.
+    fn shell_for(&self, agent: &str) -> Result<Shell> {
+        if agent == MAIN {
+            return Ok(self.shell.clone());
+        }
+        Ok(self.shell.for_slot(self.slot_of(agent)?))
     }
 
     /// Frees a conversation's lane if `task` still holds it.
@@ -2668,30 +2766,46 @@ impl Agent {
         // conversation again, and Opus 5.5 lose its thinking so far.
         let (standing, hints) = if self.cfg.memory_v2 {
             self.task_notes(state)
-        } else {
+        } else if self.session_agent(&state.session) == MAIN {
+            // Memory v1 (MEMORY_V2=off) is the main agent's only.
             self.memory_prompt()
+        } else {
+            Default::default()
         };
-        let vision = *state.vision.get_or_insert_with(|| self.pixel_input(&state.model));
-        let keys = state.keys.get_or_insert_with(|| self.keys_prompt()).clone();
+        // An agent the user created (docs/project-agents.md) has no desktop
+        // apps and no pixel input: they'd see every agent's windows.
+        let agent = self.session_agent(&state.session);
+        let main = agent == MAIN;
+        let vision = *state
+            .vision
+            .get_or_insert_with(|| main && self.pixel_input(&state.model));
+        let keys = state.keys.get_or_insert_with(|| self.keys_prompt(&agent)).clone();
         let checkpoints = state.checkpoints == Some(true);
         let has = tools::Desktop {
-            apps: self.desktop.is_some(),
-            installs: self.cfg.app_installs,
+            apps: main && self.desktop.is_some(),
+            installs: main && self.cfg.app_installs,
             vision,
             checkpoints,
         };
-        let prompt = tools::system_prompt(
-            self.cfg.shell_tool,
+        let shell = self.has_shell(&agent);
+        let row = (!main).then(|| self.store.agent(&agent).ok().flatten()).flatten();
+        let identity = row.as_ref().map(|row| tools::Identity {
+            name: &row.name,
+            purpose: &row.purpose,
+        });
+        let prompt = tools::system_prompt_for(
+            shell,
             &state.clock,
             &standing,
             &self.skills.listing(),
             &keys,
             self.cfg.memory_v2,
             has,
+            identity.as_ref(),
         );
         state.messages[0] = json!({"role": "system", "content": prompt});
         let schemas = tools::schemas(
-            self.cfg.shell_tool,
+            shell,
             !self.skills.is_empty(),
             self.cfg.memory_v2,
             self.cfg.memory_v2 && state.scheduled.is_some(),
@@ -2731,12 +2845,19 @@ impl Agent {
         let background = state.scheduled.is_some();
         // Connected when a tool first needs it, so a task that doesn't
         // browse doesn't need Chrome.
-        let mut browser = Browser::new(self.cdp.clone());
+        // The task's agent's Chrome (docs/project-agents.md): its home
+        // conversation works in that Chrome's own tab, as `main` does in the
+        // main agent's.
+        let agent = self.session_agent(&state.session);
+        let mut browser = Browser::new(self.cdp_for(&agent)?);
         if background {
             // A window of its own: never a tab a conversation works in.
             browser.temporary_window();
-        } else if state.session == MAIN {
-            browser.shared(self.store.setting("tab_target")?, self.foreign_tabs());
+        } else if state.session == self.home_session(&agent) {
+            browser.shared(
+                self.store.setting(&tab_setting(&agent))?,
+                self.foreign_tabs(&agent),
+            );
         } else {
             // Its own window, kept from its earlier tasks.
             let remembered = self.store.session(&state.session)?.and_then(|s| s.tab_target);
@@ -3282,7 +3403,7 @@ impl Agent {
         if !(answer.approved
             && answer.card["kind"] == "secret"
             && state.grant.needs.shell
-            && self.secrets.has(name))
+            && self.secrets.has(&self.agent_of(&state.task), name))
             || state.grant.needs.keys.iter().any(|k| k == name)
         {
             return None;
@@ -3309,7 +3430,7 @@ impl Agent {
             Err(why) => return Ok(format!("error: {why}")),
         };
         // A key it names must be saved: the user approves using that one.
-        let saved = self.secrets.names();
+        let saved = self.secrets.names(&self.agent_of(&state.task));
         if let Some(missing) = items.iter().flat_map(|i| &i.keys).find(|k| !saved.contains(k)) {
             return Ok(format!(
                 "error: there's no saved key named {missing}. Saved keys: {}. Name only those (request_secret asks \
@@ -3433,11 +3554,12 @@ impl Agent {
         }
     }
 
-    /// Remembers a conversation's tab: `main`'s in settings, another's on
-    /// its row.
+    /// Remembers a conversation's tab: an agent's home conversation's (like
+    /// `main`) in settings, another's on its row.
     pub(crate) fn set_tab_target(&self, session: &str, target: &str) {
-        let saved = if session == MAIN {
-            self.store.set_setting("tab_target", target)
+        let agent = self.session_agent(session);
+        let saved = if session == self.home_session(&agent) {
+            self.store.set_setting(&tab_setting(&agent), target)
         } else {
             self.store.set_session_tab(session, Some(target))
         };
@@ -3446,12 +3568,13 @@ impl Agent {
         }
     }
 
-    /// A tab of each other conversation's window, and of each window an
-    /// Action needed card keeps for the user, which `main` leaves alone.
-    pub(crate) fn foreign_tabs(&self) -> Vec<String> {
+    /// In an agent's Chrome, a tab of each of its other conversations'
+    /// windows, and of each window an Action needed card of its keeps for
+    /// the user: its home conversation leaves them alone.
+    pub(crate) fn foreign_tabs(&self, agent: &str) -> Vec<String> {
         let mut tabs: Vec<String> = self
             .store
-            .session_tabs()
+            .session_tabs_of(agent)
             .unwrap_or_default()
             .into_iter()
             .map(|(_, tab)| tab)
@@ -3461,6 +3584,7 @@ impl Agent {
                 .action_tabs()
                 .unwrap_or_default()
                 .into_iter()
+                .filter(|(session, _)| self.session_agent(session) == agent)
                 .map(|(_, tab)| tab),
         );
         tabs
@@ -3471,18 +3595,26 @@ impl Agent {
     /// window closes, since it isn't in use when a task starts (`main`'s is
     /// the user's tab, which stays).
     pub(crate) fn adopt_window(&self, session: &str, tab: &str) {
-        if session != MAIN
+        let agent = self.session_agent(session);
+        if session != self.home_session(&agent)
             && let Ok(Some(row)) = self.store.session(session)
             && let Some(old) = row.tab_target.filter(|old| old != tab)
         {
-            self.close_tab_window(old);
+            self.close_tab_window(&agent, old);
         }
         self.set_tab_target(session, tab);
     }
 
-    /// Closes the window a tab is in, in the background.
-    pub(crate) fn close_tab_window(&self, tab: String) {
-        let cdp = self.cdp.clone();
+    /// Closes the window a tab is in, in an agent's Chrome, in the
+    /// background.
+    pub(crate) fn close_tab_window(&self, agent: &str, tab: String) {
+        let cdp = match self.cdp_for(agent) {
+            Ok(cdp) => cdp,
+            Err(err) => {
+                tracing::warn!(err = %format!("{err:#}"), "couldn't close a window");
+                return;
+            }
+        };
         tokio::spawn(async move {
             if let Err(err) = cdp.close_window_of(&tab).await {
                 tracing::warn!(err = %format!("{err:#}"), "couldn't close a window");
@@ -3717,14 +3849,15 @@ impl Agent {
             skills: &state.skills_read,
             plan_note: state.plan_note.as_deref(),
             // The instructions list the keys as they were when the task started.
-            keys: (state.keys.as_deref() != Some(self.keys_prompt().as_str())).then(|| {
-                let names = self.secrets.names();
-                if names.is_empty() {
-                    "none".to_string()
-                } else {
-                    names.join(", ")
-                }
-            }),
+            keys: (state.keys.as_deref() != Some(self.keys_prompt(&self.agent_of(&state.task)).as_str()))
+                .then(|| {
+                    let names = self.secrets.names(&self.agent_of(&state.task));
+                    if names.is_empty() {
+                        "none".to_string()
+                    } else {
+                        names.join(", ")
+                    }
+                }),
             now: (now != state.clock).then_some(now),
             tainted: state.tainted,
             denied: &state.denied,
@@ -4042,11 +4175,11 @@ impl Agent {
             }
             "app_windows" | "app_observe" | "app_find" | "app_act" | "app_screenshot" | "app_gui"
             | "app_zoom"
-                if self.desktop.is_some() =>
+                if self.desktop.is_some() && self.agent_of(task_id) == MAIN =>
             {
                 self.app_tool(task_id, name, args, schedule, resumed).await
             }
-            "install_app" if self.cfg.app_installs => {
+            "install_app" if self.cfg.app_installs && self.agent_of(task_id) == MAIN => {
                 self.install_app(task_id, args, schedule, tainted, resumed).await
             }
             "remember" | "forget" => self.memory_tool(task_id, name, args, schedule),
@@ -4063,7 +4196,7 @@ impl Agent {
                 self.schedule_task(task_id, args, tainted, resumed)
             }
             "list_schedules" => {
-                let schedules = self.store.schedules()?;
+                let schedules = self.store.schedules_of(&self.agent_of(task_id))?;
                 if schedules.is_empty() {
                     return Ok("no schedules".into());
                 }
@@ -4087,6 +4220,11 @@ impl Agent {
                     return Ok("not cancelled: scheduled runs cannot change schedules.".into());
                 }
                 let id = number("id").ok_or_else(|| anyhow!("id is required"))?;
+                // Only its own agent's.
+                let agent = self.agent_of(task_id);
+                if self.store.schedule(id)?.is_none_or(|s| s.agent != agent) {
+                    return Ok(format!("there's no schedule #{id}"));
+                }
                 self.acted(task_id)?;
                 if self.store.delete_schedule(id)? {
                     self.stop_schedule_runs(id);
@@ -4111,7 +4249,7 @@ impl Agent {
                 let timeout = number("timeout").map_or(10, |n| n.max(1) as u64);
                 browser.wait_for(text("text"), timeout).await
             }
-            "run_shell" if self.cfg.shell_tool => {
+            "run_shell" if self.has_shell(&self.agent_of(task_id)) => {
                 let timeout = number("timeout").map_or(120, |n| n.max(1) as u64);
                 let asked = asked_secrets(args);
                 // "Run without asking", read now: turning it off applies at once.
@@ -4134,10 +4272,10 @@ impl Agent {
                 )
                 .await
             }
-            "request_secret" if self.cfg.shell_tool => {
+            "request_secret" if self.has_shell(&self.agent_of(task_id)) => {
                 self.request_secret(task_id, args, tainted, resumed, schedule.is_some())
             }
-            "request_access" if self.cfg.shell_tool => {
+            "request_access" if self.has_shell(&self.agent_of(task_id)) => {
                 self.request_access(task_id, args, tainted, resumed, schedule.is_some())
             }
             _ => Ok(format!("error: unknown tool {name}")),
@@ -4152,10 +4290,12 @@ impl Agent {
         login: Option<&str>,
     ) -> Result<String> {
         let actor = memory::Actor::User { login };
+        let agent = self.agent_of(task_id);
         match command {
             MemoryCommand::Remember { kind, text } => {
                 let saved = memory::remember(
                     &self.store,
+                    &agent,
                     &self.secrets,
                     actor,
                     memory::New {
@@ -4177,7 +4317,7 @@ impl Agent {
                     return Ok(format!("No memory #{typed}."));
                 };
                 if matches!(
-                    memory::forget(&self.store, actor, id)?,
+                    memory::forget(&self.store, &agent, actor, id)?,
                     memory::Forgot::Forgotten(_)
                 ) {
                     self.emit(
@@ -4212,6 +4352,7 @@ impl Agent {
                 .filter(|s| *s > 0),
             schedule,
         };
+        let agent = self.agent_of(task_id);
         match name {
             "remember" | "forget" if schedule.is_some() => Ok(
                 "not changed: scheduled runs don't change memories. Your report is \
@@ -4232,6 +4373,7 @@ impl Agent {
                 };
                 let saved = memory::remember(
                     &self.store,
+                    &agent,
                     &self.secrets,
                     actor,
                     memory::New {
@@ -4262,7 +4404,7 @@ impl Agent {
             }
             "forget" => {
                 if let Some(id) = number("id") {
-                    return Ok(match memory::forget(&self.store, actor, id)? {
+                    return Ok(match memory::forget(&self.store, &agent, actor, id)? {
                         memory::Forgot::Forgotten(_) => {
                             self.emit(
                                 "memory.forgotten",
@@ -4280,30 +4422,32 @@ impl Agent {
                 let Some(query) = text("query") else {
                     return Ok("error: give the id of the memory, or a query describing it".into());
                 };
-                Ok(match memory::forget_matching(&self.store, actor, query)? {
-                    memory::Forgot::Forgotten(item) => {
-                        self.emit(
-                            "memory.forgotten",
-                            json!({"task": task_id, "id": item.id, "by": "agent"}),
-                        );
-                        format!("forgot #{}", item.id)
-                    }
-                    memory::Forgot::Candidates(items) => format!(
-                        "several memories match, so nothing was forgotten. Call forget with the id of the right \
+                Ok(
+                    match memory::forget_matching(&self.store, &agent, actor, query)? {
+                        memory::Forgot::Forgotten(item) => {
+                            self.emit(
+                                "memory.forgotten",
+                                json!({"task": task_id, "id": item.id, "by": "agent"}),
+                            );
+                            format!("forgot #{}", item.id)
+                        }
+                        memory::Forgot::Candidates(items) => format!(
+                            "several memories match, so nothing was forgotten. Call forget with the id of the right \
                          one:\n{}",
-                        items
-                            .iter()
-                            .map(|m| format!("#{} [{}] {}", m.id, m.kind, m.text))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    ),
-                    memory::Forgot::RuleNeedsId(item) | memory::Forgot::Protected(item) => format!(
-                        "memory #{} requires a direct user action. Tell the user they can remove it in Memory \
+                            items
+                                .iter()
+                                .map(|m| format!("#{} [{}] {}", m.id, m.kind, m.text))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        ),
+                        memory::Forgot::RuleNeedsId(item) | memory::Forgot::Protected(item) => format!(
+                            "memory #{} requires a direct user action. Tell the user they can remove it in Memory \
                          or enter \"forget #{}\" in chat",
-                        item.id, item.id
-                    ),
-                    memory::Forgot::Nothing => "no memory matches that".into(),
-                })
+                            item.id, item.id
+                        ),
+                        memory::Forgot::Nothing => "no memory matches that".into(),
+                    },
+                )
             }
             _ => {
                 let Some(query) = text("query") else {
@@ -4314,7 +4458,7 @@ impl Agent {
                     .map(|k| k.iter().filter_map(Value::as_str).collect())
                     .unwrap_or_default();
                 let limit = args["limit"].as_i64().unwrap_or(8).clamp(1, 20);
-                let found = memory::search(&self.store, query, &kinds, limit)?;
+                let found = memory::search(&self.store, &agent, query, &kinds, limit)?;
                 if found.is_empty() {
                     return Ok("nothing in memory matches that".into());
                 }
@@ -4363,9 +4507,10 @@ impl Agent {
         shown: Option<&[i64]>,
     ) -> Option<memory::Recall> {
         let started = Instant::now();
+        let agent = self.agent_of(task);
         let recall = match shown {
-            Some(shown) => memory::recall_again(&self.store, schedule, shown),
-            None => memory::recall(&self.store, request, schedule),
+            Some(shown) => memory::recall_again(&self.store, &agent, schedule, shown),
+            None => memory::recall(&self.store, &agent, request, schedule),
         };
         match recall {
             Ok(recall) => {
@@ -4414,7 +4559,7 @@ impl Agent {
             .chars()
             .take(SCHEDULE_NAME_MAX_CHARS)
             .collect();
-        if self.store.schedules()?.len() >= schedule::MAX_SCHEDULES {
+        if self.store.schedules_of(&self.agent_of(task_id))?.len() >= schedule::MAX_SCHEDULES {
             return Ok(format!(
                 "not scheduled: there are already {} schedules; ask the user which to cancel",
                 schedule::MAX_SCHEDULES
@@ -4486,11 +4631,14 @@ impl Agent {
         Ok(Some(event))
     }
 
-    /// A repeating schedule a person sets up in the web app: the same limits
-    /// as schedule_task, no card (they chose it). The app sends its time zone,
-    /// remembered as a message's is.
+    /// A repeating schedule a person sets up in the web app, for an agent
+    /// (its home conversation's): the same limits as schedule_task, no card
+    /// (they chose it). The app sends its time zone, remembered as a
+    /// message's is.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_user_schedule(
         &self,
+        agent: &str,
         name: &str,
         prompt: &str,
         cron: &str,
@@ -4504,7 +4652,7 @@ impl Agent {
         }
         let prompt: String = prompt.chars().take(SCHEDULE_PROMPT_MAX_CHARS).collect();
         let name: String = name.chars().take(SCHEDULE_NAME_MAX_CHARS).collect();
-        let existing = self.store.schedules().map_err(|e| e.to_string())?;
+        let existing = self.store.schedules_of(agent).map_err(|e| e.to_string())?;
         if existing.len() >= schedule::MAX_SCHEDULES {
             return Err(format!(
                 "there are already {} schedules; cancel one first",
@@ -4525,6 +4673,9 @@ impl Agent {
             .map_err(|e| e.to_string())?;
         self.store
             .set_schedule_origin(saved.id, &self.policy_version(), "user")
+            .map_err(|e| e.to_string())?;
+        self.store
+            .set_schedule_session(saved.id, &self.home_session(agent))
             .map_err(|e| e.to_string())?;
         if auto_approve {
             self.store
@@ -4585,14 +4736,15 @@ impl Agent {
             }
         };
         let replace = args["replace"].as_bool().unwrap_or(false);
+        let agent = self.agent_of(task_id);
         if resumed.is_none() {
-            if self.secrets.has(&name) && !replace {
+            if self.secrets.has(&agent, &name) && !replace {
                 return Ok(format!(
                     "{name} is already saved: use it in run_shell as ${name}. If it was rejected or has expired, \
                      ask again with replace set."
                 ));
             }
-            if !self.secrets.has(&name) && self.secrets.names().len() >= secrets::MAX_SECRETS {
+            if !self.secrets.has(&agent, &name) && self.secrets.names(&agent).len() >= secrets::MAX_SECRETS {
                 return Ok(
                     "not asked: there are too many saved keys; ask the user to delete some in Settings"
                         .into(),
@@ -4608,7 +4760,7 @@ impl Agent {
                 "not asked: a scheduled run can't ask for keys. Say in your report that {label} is missing; the \
                  user adds it in the web app's Keys and tokens."
             ),
-            Decision::Approved if self.secrets.has(&name) => format!(
+            Decision::Approved if self.secrets.has(&agent, &name) => format!(
                 "saved: the user gave their {label} as {name}. Commands get it as an environment variable when \
                  they name it (${name}) or list it in secrets. You can't see its value; output shows it as \
                  [secret {name}]. Pass it per command rather than writing it into files."
@@ -4815,9 +4967,10 @@ impl Agent {
         if split_sudo(command).0 {
             return Ok("not run: system administration is the owner's, as root outside the agent.".into());
         }
-        let (keys, unknown) = self.secrets.used_by(command, asked);
+        let agent = self.agent_of(task_id);
+        let (keys, unknown) = self.secrets.used_by(&agent, command, asked);
         if !unknown.is_empty() {
-            let saved = self.secrets.names();
+            let saved = self.secrets.names(&agent);
             return Ok(format!(
                 "not run: no saved key named {}. Saved keys: {}. Use request_secret to ask the user for one.",
                 unknown.join(", "),
@@ -4913,7 +5066,7 @@ impl Agent {
             .iter()
             .map(|name| KeyFile {
                 name: name.clone(),
-                path: self.secrets.path(name),
+                path: self.secrets.path(&agent, name),
             })
             .collect();
         // Ordinary commands of different conversations and scheduled runs
@@ -4936,11 +5089,11 @@ impl Agent {
         // Every saved value is redacted before the output is cut to size
         // (shell.rs), so no part of one is left at a cut.
         let mut output = self
-            .shell
+            .shell_for(&agent)?
             .run(command, timeout, &files, &self.secrets.snapshot(), route, cancel)
             .await?;
         if !keys.is_empty() {
-            let _ = self.store.secrets_used(&keys);
+            let _ = self.store.secrets_used(&agent, &keys);
         }
         // Again for a key saved while the command ran.
         output.text = self.secrets.redact(&output.text).into_owned();
@@ -5155,19 +5308,28 @@ impl Agent {
         self.notify_action_needed(task_id, &id, reason);
     }
 
-    /// The saved keys, by name, for the system prompt.
-    fn keys_prompt(&self) -> String {
-        self.secret_infos()
+    /// Whether an agent's tasks have the shell: the main agent's when
+    /// SHELL_TOOL is on. An agent the user created gets one with its slot's
+    /// shell user (docs/project-agents.md §8.2).
+    /// Whether an agent has run_shell: the main agent when SHELL_TOOL is on,
+    /// an agent the user made when its slot is on this desktop too.
+    pub(crate) fn has_shell(&self, agent: &str) -> bool {
+        self.cfg.shell_tool && (agent == MAIN || self.slot_of(agent).is_ok())
+    }
+
+    /// An agent's saved keys, by name, for the system prompt.
+    fn keys_prompt(&self, agent: &str) -> String {
+        self.secret_infos(agent)
             .iter()
             .map(|info| format!("- {}: {}\n", info.name, info.label))
             .collect()
     }
 
-    /// The saved keys (never their values), for the model and the apps.
-    pub fn secret_infos(&self) -> Vec<SecretInfo> {
-        let infos = self.store.secrets().unwrap_or_default();
+    /// An agent's saved keys (never their values), for the model and the apps.
+    pub fn secret_infos(&self, agent: &str) -> Vec<SecretInfo> {
+        let infos = self.store.secrets(agent).unwrap_or_default();
         self.secrets
-            .names()
+            .names(agent)
             .into_iter()
             .map(|name| {
                 infos
@@ -5185,10 +5347,11 @@ impl Agent {
             .collect()
     }
 
-    /// Saves a key the user typed or pasted in the app. Only its name and
-    /// label are logged or shown again.
+    /// Saves an agent's key the user typed or pasted in the app. Only its
+    /// name and label are logged or shown again.
     pub fn save_secret(
         &self,
+        agent: &str,
         name: &str,
         value: &str,
         label: Option<&str>,
@@ -5196,7 +5359,7 @@ impl Agent {
     ) -> Result<SecretInfo, SecretError> {
         secrets::check_name(name).map_err(SecretError::Invalid)?;
         secrets::check_value(value).map_err(SecretError::Invalid)?;
-        if !self.secrets.has(name) && self.secrets.names().len() >= secrets::MAX_SECRETS {
+        if !self.secrets.has(agent, name) && self.secrets.names(agent).len() >= secrets::MAX_SECRETS {
             return Err(SecretError::Invalid(format!(
                 "there are already {} saved keys; delete some first",
                 secrets::MAX_SECRETS
@@ -5204,7 +5367,7 @@ impl Agent {
         }
         // The label the user gave, else the one it had, else the one asked with.
         let current = self
-            .secret_infos()
+            .secret_infos(agent)
             .into_iter()
             .find(|i| i.name == name)
             .map(|i| i.label);
@@ -5219,22 +5382,27 @@ impl Agent {
             .chars()
             .take(SECRET_LABEL_MAX_CHARS)
             .collect();
-        self.secrets.put(name, value).map_err(SecretError::Failed)?;
+        self.secrets
+            .put(agent, name, value)
+            .map_err(SecretError::Failed)?;
         let info = self
             .store
-            .save_secret(name, &label)
+            .save_secret(agent, name, &label)
             .map_err(SecretError::Failed)?;
-        tracing::info!(name, by = ?by, "key saved");
-        self.emit("secret.saved", json!({"name": name, "label": label, "by": by}));
+        tracing::info!(name, agent, by = ?by, "key saved");
+        self.emit(
+            "secret.saved",
+            json!({"name": name, "label": label, "by": by, "agent": agent}),
+        );
         Ok(info)
     }
 
-    pub fn delete_secret(&self, name: &str, by: Option<String>) -> Result<bool> {
-        let removed = self.secrets.remove(name)?;
-        let recorded = self.store.delete_secret(name)?;
+    pub fn delete_secret(&self, agent: &str, name: &str, by: Option<String>) -> Result<bool> {
+        let removed = self.secrets.remove(agent, name)?;
+        let recorded = self.store.delete_secret(agent, name)?;
         if removed || recorded {
-            tracing::info!(name, by = ?by, "key deleted");
-            self.emit("secret.deleted", json!({"name": name, "by": by}));
+            tracing::info!(name, agent, by = ?by, "key deleted");
+            self.emit("secret.deleted", json!({"name": name, "by": by, "agent": agent}));
         }
         Ok(removed || recorded)
     }
@@ -5303,6 +5471,7 @@ pub(crate) fn test_agent() -> (Arc<Agent>, std::path::PathBuf) {
         model: "zai-org/GLM-5.3".into(),
         consolidation_model: crate::consolidate::DEFAULT_MODEL.into(),
         cdp_url: "http://127.0.0.1:1".into(),
+        agent_slots: 0,
         state_dir: dir.clone(),
         workdir: dir.clone(),
         run_as: String::new(),
@@ -5431,6 +5600,7 @@ mod tests {
     fn a_schedule(agent: &Agent, auto_approve: bool) -> i64 {
         let made = agent
             .add_user_schedule(
+                MAIN,
                 "Hourly check",
                 "Check the build",
                 "0 * * * *",
@@ -5794,7 +5964,7 @@ mod tests {
         let (_stop, mut cancel) = watch::channel(false);
         agent
             .secrets
-            .put("GITHUB_TOKEN", "ghp_test_value_123456")
+            .put(MAIN, "GITHUB_TOKEN", "ghp_test_value_123456")
             .unwrap();
         agent
             .set_auto_approve(true, Some(&agent.settings().auto_approve_version), None)
@@ -5952,7 +6122,7 @@ mod tests {
         let (agent, dir) = test_agent();
         agent
             .secrets
-            .put("GITHUB_TOKEN", "ghp_test_value_123456")
+            .put(MAIN, "GITHUB_TOKEN", "ghp_test_value_123456")
             .unwrap();
         let (_stop, mut cancel) = watch::channel(false);
         let original = "rm -rf ./old";
@@ -6830,7 +7000,7 @@ mod tests {
         let (agent, dir) = test_agent();
         agent
             .secrets
-            .put("GITHUB_TOKEN", "ghp_test_value_123456")
+            .put(MAIN, "GITHUB_TOKEN", "ghp_test_value_123456")
             .unwrap();
         let card = json!({
             "kind": "browser", "action": "type", "target": "Message", "text": "Hi", "editable": true,
@@ -7034,6 +7204,7 @@ mod user_schedule_tests {
         let clock = UserClock::from_app("America/Toronto", -18000).unwrap();
         let made = agent
             .add_user_schedule(
+                MAIN,
                 "Morning inbox",
                 "Summarize the last 24 hours of email.",
                 "0 8 * * 1-5",
@@ -7051,23 +7222,23 @@ mod user_schedule_tests {
             "remembered, as a message's is"
         );
         let too_often = agent
-            .add_user_schedule("Every minute", "x", "* * * * *", None, None, false)
+            .add_user_schedule(MAIN, "Every minute", "x", "* * * * *", None, None, false)
             .unwrap_err();
         assert!(too_often.contains("15 minutes"), "{too_often}");
         assert!(
             agent
-                .add_user_schedule("Morning inbox", "y", "0 9 * * *", None, None, false)
+                .add_user_schedule(MAIN, "Morning inbox", "y", "0 9 * * *", None, None, false)
                 .unwrap_err()
                 .contains("already")
         );
         assert!(
             agent
-                .add_user_schedule("Bad", "y", "not a cron", None, None, false)
+                .add_user_schedule(MAIN, "Bad", "y", "not a cron", None, None, false)
                 .is_err()
         );
         assert!(
             agent
-                .add_user_schedule("", "y", "0 9 * * *", None, None, false)
+                .add_user_schedule(MAIN, "", "y", "0 9 * * *", None, None, false)
                 .is_err()
         );
         assert_eq!(agent.store.schedules().unwrap().len(), 1);
@@ -7194,7 +7365,15 @@ mod background_tests {
 
     fn a_schedule(agent: &Agent) -> Schedule {
         let made = agent
-            .add_user_schedule("Hourly check", "Check the build", "0 * * * *", None, None, true)
+            .add_user_schedule(
+                MAIN,
+                "Hourly check",
+                "Check the build",
+                "0 * * * *",
+                None,
+                None,
+                true,
+            )
             .unwrap();
         agent
             .store
@@ -8056,7 +8235,10 @@ mod background_tests {
         use std::os::unix::fs::PermissionsExt;
         let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!((mode(&file), mode(&dir.join("model-keys"))), (0o600, 0o700));
-        assert!(!agent.secrets.has("ANTHROPIC_API_KEY"), "commands never get it");
+        assert!(
+            !agent.secrets.has(MAIN, "ANTHROPIC_API_KEY"),
+            "commands never get it"
+        );
         // Together still has none: its models can't be picked.
         assert!(
             agent
@@ -8801,7 +8983,7 @@ mod plan_tests {
         );
         agent
             .secrets
-            .put("GITHUB_TOKEN", "ghp_test_value_123456")
+            .put(MAIN, "GITHUB_TOKEN", "ghp_test_value_123456")
             .unwrap();
 
         // Steps that need the user's OK: one card for all of them.
@@ -9010,7 +9192,7 @@ mod plan_tests {
         // A plan approved before any card: never asked.
         agent
             .secrets
-            .put("GITHUB_TOKEN", "ghp_test_value_123456")
+            .put(MAIN, "GITHUB_TOKEN", "ghp_test_value_123456")
             .unwrap();
         agent.unplanned.lock().unwrap().insert("t1".into());
         let park = parks(agent.update_plan(&mut state, &plan_args(), None));
@@ -9104,7 +9286,7 @@ mod plan_tests {
                           "reason": "uses your saved key", "secrets": ["POSTMAN_API_KEY"], "timeout": 10});
         agent
             .secrets
-            .put("POSTMAN_API_KEY", "PMAK-test-value-123456")
+            .put(MAIN, "POSTMAN_API_KEY", "PMAK-test-value-123456")
             .unwrap();
 
         // Without commands granted, saving the key grants nothing.
@@ -9227,7 +9409,7 @@ mod plan_tests {
             .unwrap();
         agent
             .secrets
-            .put("GITHUB_TOKEN", "ghp_test_value_123456")
+            .put(MAIN, "GITHUB_TOKEN", "ghp_test_value_123456")
             .unwrap();
         let mut state = a_task(&agent);
         parks(agent.update_plan(&mut state, &plan_args(), None));
@@ -9248,7 +9430,7 @@ mod plan_tests {
         let (agent, dir) = test_agent();
         agent
             .secrets
-            .put("GITHUB_TOKEN", "ghp_test_value_123456")
+            .put(MAIN, "GITHUB_TOKEN", "ghp_test_value_123456")
             .unwrap();
         let mut state = a_task(&agent);
         let park = parks(agent.update_plan(&mut state, &plan_args(), None));
@@ -9289,7 +9471,7 @@ mod plan_tests {
         let (agent, dir) = test_agent();
         agent
             .secrets
-            .put("GITHUB_TOKEN", "ghp_test_value_123456")
+            .put(MAIN, "GITHUB_TOKEN", "ghp_test_value_123456")
             .unwrap();
         let mut state = a_task(&agent);
         state.messages = vec![
@@ -9331,7 +9513,7 @@ mod plan_tests {
         let (agent, dir) = agent_on(&model);
         agent
             .secrets
-            .put("GITHUB_TOKEN", "ghp_test_value_123456")
+            .put(MAIN, "GITHUB_TOKEN", "ghp_test_value_123456")
             .unwrap();
         let mut state = a_task(&agent);
         // Started at another time, which its system prompt said before the card.
@@ -9396,7 +9578,7 @@ mod plan_tests {
         let (agent, dir) = agent_on(&model);
         agent
             .secrets
-            .put("GITHUB_TOKEN", "ghp_test_value_123456")
+            .put(MAIN, "GITHUB_TOKEN", "ghp_test_value_123456")
             .unwrap();
         let note = |text: &str| {
             let actor = memory::Actor::Agent {
@@ -9410,17 +9592,17 @@ mod plan_tests {
                 replaces: None,
                 valid_until: None,
             };
-            memory::remember(&agent.store, &agent.secrets, actor, new).unwrap();
+            memory::remember(&agent.store, MAIN, &agent.secrets, actor, new).unwrap();
         };
         note("The shopping list is kept in Mousepad");
         let mut state = a_task(&agent);
         state.clock = "Monday 2026-01-05 09:00 (UTC, UTC+00:00)".into();
         // What the task's first stretch settled: its notes, its keys' list
         // and whether it gets screenshots.
-        let first = memory::recall(&agent.store, "write the list", None).unwrap();
+        let first = memory::recall(&agent.store, MAIN, "write the list", None).unwrap();
         assert!(first.hints.contains("Mousepad"), "{}", first.hints);
         state.recalled = Some(first.recalled.clone());
-        state.keys = Some(agent.keys_prompt());
+        state.keys = Some(agent.keys_prompt(MAIN));
         state.vision = Some(false);
         let call = json!({"id": "c1", "type": "function",
             "function": {"name": "update_plan", "arguments": plan_args().to_string()}});
@@ -9447,7 +9629,10 @@ mod plan_tests {
             .unwrap();
         // While it waits on the card, a key is saved and the agent's memory
         // gains a newer note: neither changes what's ahead of the conversation.
-        agent.secrets.put("NPM_TOKEN", "npm_test_value_654321").unwrap();
+        agent
+            .secrets
+            .put(MAIN, "NPM_TOKEN", "npm_test_value_654321")
+            .unwrap();
         note("The shopping list was last changed on Friday");
         assert!(
             agent
@@ -9476,8 +9661,8 @@ mod plan_tests {
             "the notes the cache has"
         );
         // A new task gets both.
-        assert!(agent.keys_prompt().contains("NPM_TOKEN"));
-        let later = memory::recall(&agent.store, "write the list", None).unwrap();
+        assert!(agent.keys_prompt(MAIN).contains("NPM_TOKEN"));
+        let later = memory::recall(&agent.store, MAIN, "write the list", None).unwrap();
         assert!(later.hints.contains("Friday"));
         std::fs::remove_dir_all(dir).ok();
     }
@@ -9497,7 +9682,7 @@ mod plan_tests {
                 replaces: None,
                 valid_until: None,
             };
-            memory::remember(&agent.store, &agent.secrets, actor, new).unwrap();
+            memory::remember(&agent.store, MAIN, &agent.secrets, actor, new).unwrap();
         };
         let sql = |sql: &str| {
             let run = |conn: &rusqlite::Connection| Ok(conn.execute_batch(sql)?);
@@ -9593,7 +9778,7 @@ mod plan_tests {
         let (agent, dir) = test_agent();
         agent
             .secrets
-            .put("GITHUB_TOKEN", "ghp_test_value_123456")
+            .put(MAIN, "GITHUB_TOKEN", "ghp_test_value_123456")
             .unwrap();
         let mut state = a_task(&agent);
         let park = parks(agent.update_plan(&mut state, &plan_args(), None));
@@ -9788,7 +9973,7 @@ mod checkpoint_tests {
         state.opening = Some(2);
         state.checkpoints = Some(true);
         state.clock = agent.user_clock().now();
-        state.keys = Some(agent.keys_prompt());
+        state.keys = Some(agent.keys_prompt(MAIN));
         state.review.at_message = 2;
         state
     }
@@ -10339,7 +10524,7 @@ mod checkpoint_tests {
         let (agent, dir) = agent_with_checkpoints("http://127.0.0.1:1/unused");
         agent
             .secrets
-            .put("GITHUB_TOKEN", "ghp_test_value_123456")
+            .put(MAIN, "GITHUB_TOKEN", "ghp_test_value_123456")
             .unwrap();
         let mut state = a_task(
             &agent,

@@ -39,7 +39,6 @@ const SCHEDULE_REPORTS_BUDGET_CHARS: usize = 2_400;
 const CANDIDATES: i64 = 50;
 /// Recency halves every this many days (setting `memory_fact_half_life_days`).
 pub const DEFAULT_HALF_LIFE_DAYS: f64 = 30.0;
-const AGENT: &str = "main";
 
 pub const KINDS: [&str; 4] = ["rule", "preference", "fact", "work_log"];
 
@@ -167,11 +166,12 @@ pub(crate) fn unix_now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-pub(crate) fn active_count(conn: &Connection) -> Result<i64> {
+/// An agent's active memories (each agent has its own cap, docs/project-agents.md).
+pub(crate) fn active_count(conn: &Connection, agent: &str) -> Result<i64> {
     Ok(conn.query_row(
         "SELECT COUNT(*) FROM memory WHERE agent = ?1 AND status = 'active'
            AND (valid_until IS NULL OR valid_until > ?2)",
-        params![AGENT, unix_now()],
+        params![agent, unix_now()],
         |r| r.get(0),
     )?)
 }
@@ -221,11 +221,24 @@ pub fn check_text(text: &str, keys: &secrets::Secrets) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn get(conn: &Connection, id: i64) -> Result<Option<Item>> {
+/// The agent a memory is whose: for the apps' edits by id (None: no such
+/// memory).
+pub fn owner(store: &crate::store::Store, id: i64) -> Result<Option<String>> {
+    store.read(|conn| {
+        Ok(conn
+            .query_row("SELECT agent FROM memory WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    })
+}
+
+/// One of an agent's memories.
+pub(crate) fn get(conn: &Connection, agent: &str, id: i64) -> Result<Option<Item>> {
     Ok(conn
         .query_row(
             &format!("SELECT {ITEM_COLUMNS} FROM memory WHERE id = ?1 AND agent = ?2"),
-            params![id, AGENT],
+            params![id, agent],
             Item::from_row,
         )
         .optional()?)
@@ -276,6 +289,7 @@ pub(crate) fn supersede(tx: &Transaction, old: &Item, new: i64, actor: &Actor) -
 /// Saves a memory under the rules above.
 pub fn remember(
     store: &crate::store::Store,
+    agent: &str,
     keys: &secrets::Secrets,
     actor: Actor,
     new: New,
@@ -315,7 +329,7 @@ pub fn remember(
         };
         let now = unix_now();
         let replaced = match new.replaces {
-            Some(id) => match get(tx, id)? {
+            Some(id) => match get(tx, agent, id)? {
                 Some(old) if old.status == "active" && old.valid_until.is_none_or(|until| until > now) => {
                     Some(old)
                 }
@@ -323,7 +337,7 @@ pub fn remember(
             },
             None => None,
         };
-        if replaced.is_none() && active_count(tx)? >= MAX_ACTIVE {
+        if replaced.is_none() && active_count(tx, agent)? >= MAX_ACTIVE {
             return Ok(Saved::Refused(format!(
                 "there are already {MAX_ACTIVE} memories; older ones have to be consolidated or forgotten first"
             )));
@@ -360,7 +374,7 @@ pub fn remember(
                  RETURNING {ITEM_COLUMNS}"
             ),
             params![
-                AGENT,
+                agent,
                 text,
                 trust == "user_stated",
                 kind,
@@ -388,12 +402,12 @@ pub fn remember(
 
 /// Deletes a memory (it leaves recall at once; the row is purged after 30
 /// days). Returns it as it was, if it existed.
-pub fn forget(store: &crate::store::Store, actor: Actor, id: i64) -> Result<Forgot> {
-    store.transact(|tx| forget_in(tx, actor, id))
+pub fn forget(store: &crate::store::Store, agent: &str, actor: Actor, id: i64) -> Result<Forgot> {
+    store.transact(|tx| forget_in(tx, agent, actor, id))
 }
 
-fn forget_in(tx: &Transaction, actor: Actor, id: i64) -> Result<Forgot> {
-    let Some(item) = get(tx, id)? else {
+fn forget_in(tx: &Transaction, agent: &str, actor: Actor, id: i64) -> Result<Forgot> {
+    let Some(item) = get(tx, agent, id)? else {
         return Ok(Forgot::Nothing);
     };
     if item.status == "deleted" {
@@ -432,9 +446,14 @@ pub enum Forgot {
 
 /// Forgets the memory a description clearly points at: the only match, or
 /// one ranked at least twice as relevant as the next.
-pub fn forget_matching(store: &crate::store::Store, actor: Actor, query: &str) -> Result<Forgot> {
+pub fn forget_matching(
+    store: &crate::store::Store,
+    agent: &str,
+    actor: Actor,
+    query: &str,
+) -> Result<Forgot> {
     store.transact(|tx| {
-        let found = fts_candidates(tx, query, &[], 5, false)?;
+        let found = fts_candidates(tx, agent, query, &[], 5, false)?;
         let clear = match found.as_slice() {
             [] => return Ok(Forgot::Nothing),
             [only] => Some(only),
@@ -443,7 +462,7 @@ pub fn forget_matching(store: &crate::store::Store, actor: Actor, query: &str) -
         };
         match clear {
             Some((item, _)) if item.kind == "rule" => Ok(Forgot::RuleNeedsId(item.clone())),
-            Some((item, _)) => forget_in(tx, actor, item.id),
+            Some((item, _)) => forget_in(tx, agent, actor, item.id),
             None => Ok(Forgot::Candidates(
                 found.into_iter().map(|(item, _)| item).collect(),
             )),
@@ -511,6 +530,7 @@ fn prefixed_columns() -> String {
 /// (more negative is more relevant), most relevant first. `kinds` empty: all.
 pub(crate) fn fts_candidates(
     conn: &Connection,
+    agent: &str,
     query: &str,
     kinds: &[&str],
     limit: i64,
@@ -529,7 +549,7 @@ pub(crate) fn fts_candidates(
         kind_filter(kinds)
     ))?;
     let rows = stmt.query_map(
-        params![fts, AGENT, unix_now(), limit.clamp(1, CANDIDATES), hints_only],
+        params![fts, agent, unix_now(), limit.clamp(1, CANDIDATES), hints_only],
         |row| Ok((Item::from_row(row)?, row.get::<_, f64>(18)?)),
     )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -577,12 +597,13 @@ fn rank(candidates: Vec<(Item, Option<f64>)>, half_life_days: f64, now: i64) -> 
 /// notes are (`score`), best first. `kinds` empty: all kinds.
 pub fn search(
     store: &crate::store::Store,
+    agent: &str,
     query: &str,
     kinds: &[&str],
     limit: i64,
 ) -> Result<Vec<(Item, f64)>> {
     let half_life = half_life_days(store);
-    let candidates = store.read(|conn| fts_candidates(conn, query, kinds, CANDIDATES, false))?;
+    let candidates = store.read(|conn| fts_candidates(conn, agent, query, kinds, CANDIDATES, false))?;
     let candidates = candidates.into_iter().map(|(item, b)| (item, Some(b))).collect();
     let mut ranked = rank(candidates, half_life, unix_now());
     ranked.truncate(limit.clamp(1, 50) as usize);
@@ -602,9 +623,11 @@ pub fn half_life_days(store: &crate::store::Store) -> f64 {
 
 /// The user vouches for a hint (an inferred or imported memory): it becomes
 /// something they said.
-pub fn approve(store: &crate::store::Store, actor: Actor, id: i64) -> Result<Option<Item>> {
+pub fn approve(store: &crate::store::Store, agent: &str, actor: Actor, id: i64) -> Result<Option<Item>> {
     store.transact(|tx| {
-        let Some(item) = get(tx, id)? else { return Ok(None) };
+        let Some(item) = get(tx, agent, id)? else {
+            return Ok(None);
+        };
         if item.status != "active" || item.trust == "user_stated" {
             return Ok(None);
         }
@@ -613,7 +636,7 @@ pub fn approve(store: &crate::store::Store, actor: Actor, id: i64) -> Result<Opt
             params![id, unix_now()],
         )?;
         record(tx, id, &actor, "approve", Some(item.snapshot()), None)?;
-        get(tx, id)
+        get(tx, agent, id)
     })
 }
 
@@ -625,10 +648,10 @@ pub fn approve(store: &crate::store::Store, actor: Actor, id: i64) -> Result<Opt
 pub fn settle_pending(store: &crate::store::Store) -> Result<usize> {
     store.transact(|tx| {
         let mut stmt = tx.prepare(&format!(
-            "SELECT {ITEM_COLUMNS} FROM memory WHERE agent = ?1 AND status = 'pending' ORDER BY id"
+            "SELECT {ITEM_COLUMNS} FROM memory WHERE status = 'pending' ORDER BY id"
         ))?;
         let waiting: Vec<Item> = stmt
-            .query_map(params![AGENT], Item::from_row)?
+            .query_map([], Item::from_row)?
             .collect::<rusqlite::Result<_>>()?;
         drop(stmt);
         for item in &waiting {
@@ -674,6 +697,7 @@ pub enum Edited {
 /// user vouches for what they wrote: it becomes user-stated.
 pub fn edit(
     store: &crate::store::Store,
+    agent: &str,
     keys: &secrets::Secrets,
     actor: Actor,
     id: i64,
@@ -694,7 +718,7 @@ pub fn edit(
         )));
     }
     store.transact(|tx| {
-        let Some(item) = get(tx, id)? else {
+        let Some(item) = get(tx, agent, id)? else {
             return Ok(Edited::NotFound);
         };
         if item.status == "deleted" {
@@ -717,7 +741,7 @@ pub fn edit(
                version = version + 1, updated = ?6 WHERE id = ?1",
             params![id, text, kind, valid_until, importance, unix_now()],
         )?;
-        let updated = get(tx, id)?.expect("just updated");
+        let updated = get(tx, agent, id)?.expect("just updated");
         record(
             tx,
             id,
@@ -780,7 +804,7 @@ pub struct Filter<'a> {
 }
 
 /// Memories for the app: newest first, or most relevant first with a query.
-pub fn list(store: &crate::store::Store, filter: &Filter) -> Result<Vec<Item>> {
+pub fn list(store: &crate::store::Store, agent: &str, filter: &Filter) -> Result<Vec<Item>> {
     let statuses: Vec<String> = filter
         .statuses
         .iter()
@@ -806,7 +830,7 @@ pub fn list(store: &crate::store::Store, filter: &Filter) -> Result<Vec<Item>> {
                      ORDER BY bm25(memory_fts) LIMIT ?3",
                     prefixed_columns()
                 ))?;
-                stmt.query_map(params![fts, AGENT, limit], Item::from_row)?
+                stmt.query_map(params![fts, agent, limit], Item::from_row)?
                     .collect::<rusqlite::Result<_>>()?
             }
             None if filter.query.is_some_and(|q| !q.trim().is_empty()) => Vec::new(),
@@ -816,7 +840,7 @@ pub fn list(store: &crate::store::Store, filter: &Filter) -> Result<Vec<Item>> {
                      ORDER BY m.id DESC LIMIT ?2",
                     prefixed_columns()
                 ))?;
-                stmt.query_map(params![AGENT, limit], Item::from_row)?
+                stmt.query_map(params![agent, limit], Item::from_row)?
                     .collect::<rusqlite::Result<_>>()?
             }
         };
@@ -845,8 +869,8 @@ pub struct Listed {
 }
 
 /// `list`, with each memory's origin.
-pub fn list_detailed(store: &crate::store::Store, filter: &Filter) -> Result<Vec<Listed>> {
-    let items = list(store, filter)?;
+pub fn list_detailed(store: &crate::store::Store, agent: &str, filter: &Filter) -> Result<Vec<Listed>> {
+    let items = list(store, agent, filter)?;
     store.read(|conn| {
         items
             .into_iter()
@@ -882,9 +906,9 @@ const RESTORED_IMPORTANCE: f64 = 0.5;
 /// Brings back an expired or replaced memory. A replaced one replaces its
 /// successor in turn (if that's still active). The decay clock starts over:
 /// what the user restored isn't expired again at the next tidy-up.
-pub fn restore(store: &crate::store::Store, actor: Actor, id: i64) -> Result<Restored> {
+pub fn restore(store: &crate::store::Store, agent: &str, actor: Actor, id: i64) -> Result<Restored> {
     store.transact(|tx| {
-        let Some(item) = get(tx, id)? else {
+        let Some(item) = get(tx, agent, id)? else {
             return Ok(Restored::NotFound);
         };
         let now = unix_now();
@@ -896,14 +920,16 @@ pub fn restore(store: &crate::store::Store, actor: Actor, id: i64) -> Result<Res
         let mut seen = std::collections::HashSet::from([id]);
         let mut successor = None;
         while let Some(next_id) = next.filter(|next_id| seen.insert(*next_id)) {
-            let Some(candidate) = get(tx, next_id)? else { break };
+            let Some(candidate) = get(tx, agent, next_id)? else {
+                break;
+            };
             if candidate.status == "active" && candidate.valid_until.is_none_or(|until| until > now) {
                 successor = Some(candidate);
                 break;
             }
             next = candidate.superseded_by;
         }
-        if successor.is_none() && active_count(tx)? >= MAX_ACTIVE {
+        if successor.is_none() && active_count(tx, agent)? >= MAX_ACTIVE {
             return Ok(Restored::Full);
         }
         // Decay (consolidate.rs) looks at `last_recalled` (else `updated`) and,
@@ -923,7 +949,7 @@ pub fn restore(store: &crate::store::Store, actor: Actor, id: i64) -> Result<Res
             supersede(tx, &successor, id, &actor)?;
             replaced = Some(successor.id);
         }
-        Ok(match get(tx, id)? {
+        Ok(match get(tx, agent, id)? {
             Some(item) => Restored::Done { item, replaced },
             None => Restored::NotFound,
         })
@@ -936,32 +962,32 @@ pub const EXPORT_VERSION: i64 = 1;
 /// Every memory except deleted ones, with all fields (`GET /memory/export`).
 /// Statuses read as the app's list shows them: one past its `valid_until` is
 /// expired, so an import passes over it like any other expired memory.
-pub fn export_json(store: &crate::store::Store) -> Result<Value> {
+pub fn export_json(store: &crate::store::Store, agent: &str) -> Result<Value> {
     // All of them, oldest first (not capped like the app's list).
     let mut memories: Vec<Item> = store.read(|conn| {
         let mut stmt = conn.prepare(&format!(
             "SELECT {ITEM_COLUMNS} FROM memory WHERE agent = ?1 AND status != 'deleted' ORDER BY id"
         ))?;
         Ok(stmt
-            .query_map(params![AGENT], Item::from_row)?
+            .query_map(params![agent], Item::from_row)?
             .collect::<rusqlite::Result<_>>()?)
     })?;
     let now = unix_now();
     memories.iter_mut().for_each(|item| show_expiry(item, now));
     let exported_at = jiff::Timestamp::now().to_string();
-    Ok(json!({"version": EXPORT_VERSION, "exported_at": exported_at, "agent": AGENT, "memories": memories}))
+    Ok(json!({"version": EXPORT_VERSION, "exported_at": exported_at, "agent": agent, "memories": memories}))
 }
 
 /// The active memories as Markdown: one section per kind, a line each with its
 /// date and trust.
-pub fn export_markdown(store: &crate::store::Store) -> Result<String> {
+pub fn export_markdown(store: &crate::store::Store, agent: &str) -> Result<String> {
     let memories: Vec<Item> = store.read(|conn| {
         let mut stmt = conn.prepare(&format!(
             "SELECT {ITEM_COLUMNS} FROM memory WHERE agent = ?1 AND status = 'active'
                AND (valid_until IS NULL OR valid_until > ?2) ORDER BY id"
         ))?;
         Ok(stmt
-            .query_map(params![AGENT, unix_now()], Item::from_row)?
+            .query_map(params![agent, unix_now()], Item::from_row)?
             .collect::<rusqlite::Result<_>>()?)
     })?;
     let mut text = String::from("# What the agent remembers\n");
@@ -1011,6 +1037,7 @@ pub const IMPORT_MAX: usize = 2_000;
 /// the file, and fixes or forgets what's wrong in the Memory screen.
 pub fn import(
     store: &crate::store::Store,
+    agent: &str,
     keys: &secrets::Secrets,
     actor: Actor,
     body: &Value,
@@ -1042,7 +1069,7 @@ pub fn import(
     };
     let mut done = Imported::default();
     store.transact(|tx| {
-        let mut active = active_count(tx)?;
+        let mut active = active_count(tx, agent)?;
         let now = unix_now();
         for entry in entries.into_iter().take(IMPORT_MAX) {
             let text = entry["text"].as_str().unwrap_or_default().trim().to_string();
@@ -1092,7 +1119,7 @@ pub fn import(
                      VALUES (?1, ?2, 0, ?3, 'active', 'imported', ?4, ?5, ?6)
                      RETURNING {ITEM_COLUMNS}"
                 ),
-                params![AGENT, text, kind, now, valid_until, importance],
+                params![agent, text, kind, now, valid_until, importance],
                 Item::from_row,
             )?;
             record(tx, item.id, &actor, "create", None, Some(item.snapshot()))?;
@@ -1163,8 +1190,13 @@ impl Recall {
 ///
 /// Pending, deleted, superseded and expired memories are never shown. The
 /// recall of each fact and work-log entry shown is recorded.
-pub fn recall(store: &crate::store::Store, request: &str, schedule: Option<i64>) -> Result<Recall> {
-    build(store, request, schedule, None)
+pub fn recall(
+    store: &crate::store::Store,
+    agent: &str,
+    request: &str,
+    schedule: Option<i64>,
+) -> Result<Recall> {
+    build(store, agent, request, schedule, None)
 }
 
 /// A task's notes again, when it resumes after a card: the same facts and
@@ -1176,8 +1208,13 @@ pub fn recall(store: &crate::store::Store, request: &str, schedule: Option<i64>)
 /// task itself saved, say) and the whole conversation would be written
 /// again. The user's rules and preferences are read fresh either way. Their
 /// recall was recorded when the task started, not again.
-pub fn recall_again(store: &crate::store::Store, schedule: Option<i64>, shown: &[i64]) -> Result<Recall> {
-    build(store, "", schedule, Some(shown))
+pub fn recall_again(
+    store: &crate::store::Store,
+    agent: &str,
+    schedule: Option<i64>,
+    shown: &[i64],
+) -> Result<Recall> {
+    build(store, agent, "", schedule, Some(shown))
 }
 
 /// The memories a task's notes are picked from.
@@ -1190,6 +1227,7 @@ enum Candidates {
 
 fn build(
     store: &crate::store::Store,
+    agent: &str,
     request: &str,
     schedule: Option<i64>,
     pinned: Option<&[i64]>,
@@ -1204,7 +1242,7 @@ fn build(
              ORDER BY kind = 'preference', importance DESC, id DESC"
         ))?;
         let rules: Vec<Item> = stmt
-            .query_map(params![AGENT, now], Item::from_row)?
+            .query_map(params![agent, now], Item::from_row)?
             .collect::<rusqlite::Result<_>>()?;
         let reports: Vec<(String, String)> = match schedule {
             Some(schedule) => {
@@ -1212,7 +1250,7 @@ fn build(
                     "SELECT started, answer FROM runs WHERE kind = 'task' AND agent = ?1 AND schedule = ?2
                        AND status = 'done' AND COALESCE(answer, '') != '' ORDER BY rowid DESC LIMIT ?3",
                 )?;
-                stmt.query_map(params![AGENT, schedule, SCHEDULE_REPORTS], |r| {
+                stmt.query_map(params![agent, schedule, SCHEDULE_REPORTS], |r| {
                     Ok((r.get(0)?, r.get(1)?))
                 })?
                 .collect::<rusqlite::Result<_>>()?
@@ -1227,12 +1265,12 @@ fn build(
                    AND (valid_until IS NULL OR valid_until > ?2) AND id IN ({ids})"
             ))?;
             let mut items: Vec<Item> = stmt
-                .query_map(params![AGENT, now], Item::from_row)?
+                .query_map(params![agent, now], Item::from_row)?
                 .collect::<rusqlite::Result<_>>()?;
             items.sort_by_key(|item| pinned.iter().position(|id| *id == item.id));
             Candidates::Shown(items)
         } else {
-            let matched = fts_candidates(conn, request, &[], CANDIDATES, true)?;
+            let matched = fts_candidates(conn, agent, request, &[], CANDIDATES, true)?;
             // Fewer matches than notes: the most recent facts and work-log entries
             // fill the rest, after the matches. Full text misses a paraphrase
             // ("works at Acme" against "started a new job at Globex"), and a
@@ -1244,7 +1282,7 @@ fn build(
                        AND (valid_until IS NULL OR valid_until > ?2)
                      ORDER BY COALESCE(updated, 0) DESC, id DESC LIMIT ?3"
                 ))?;
-                stmt.query_map(params![AGENT, now, CANDIDATES], Item::from_row)?
+                stmt.query_map(params![agent, now, CANDIDATES], Item::from_row)?
                     .filter(|row| {
                         row.as_ref()
                             .map_or(true, |item| matched.iter().all(|(m, _)| m.id != item.id))
@@ -1371,6 +1409,8 @@ fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::store::MAIN;
     use crate::store::Store;
     use std::path::Path;
 
@@ -1397,6 +1437,7 @@ mod tests {
     fn save(store: &Store, keys: &secrets::Secrets, actor: Actor, text: &str, kind: &str) -> Saved {
         remember(
             store,
+            MAIN,
             keys,
             actor,
             New {
@@ -1460,6 +1501,7 @@ mod tests {
         // After outside content, a "correction" of what the user said isn't saved; the original stays.
         let conflict = remember(
             &store,
+            MAIN,
             &keys,
             agent(),
             New {
@@ -1473,6 +1515,7 @@ mod tests {
         assert!(matches!(&conflict, Saved::Refused(why) if why.contains("came from the user")));
         let active = list(
             &store,
+            MAIN,
             &Filter {
                 limit: 10,
                 ..Filter::default()
@@ -1483,6 +1526,7 @@ mod tests {
         // A direct user correction supersedes, with history.
         let fixed = remember(
             &store,
+            MAIN,
             &keys,
             user(),
             New {
@@ -1496,6 +1540,7 @@ mod tests {
         assert!(matches!(&fixed, Saved::Active { superseded: Some(id), .. } if *id == stated.id));
         let old = list(
             &store,
+            MAIN,
             &Filter {
                 statuses: vec!["superseded"],
                 limit: 10,
@@ -1516,6 +1561,7 @@ mod tests {
         // Replacing something that isn't active is refused.
         let again = remember(
             &store,
+            MAIN,
             &keys,
             agent(),
             New {
@@ -1536,13 +1582,13 @@ mod tests {
         let user = Actor::User {
             login: Some("me@example.com"),
         };
-        let vouched = approve(&store, user, hint.id).unwrap().unwrap();
+        let vouched = approve(&store, MAIN, user, hint.id).unwrap().unwrap();
         assert_eq!(
             (vouched.status.as_str(), vouched.trust.as_str(), vouched.trusted),
             ("active", "user_stated", true)
         );
         // Already the user's: nothing to vouch for.
-        assert_eq!(approve(&store, user, hint.id).unwrap(), None);
+        assert_eq!(approve(&store, MAIN, user, hint.id).unwrap(), None);
         let last = history(&store, hint.id).unwrap().remove(0);
         assert_eq!(
             (last.action.as_str(), last.by_user.as_deref()),
@@ -1584,7 +1630,7 @@ mod tests {
             .iter()
             .map(|id| {
                 store
-                    .read(|conn| Ok(get(conn, *id)?.unwrap()))
+                    .read(|conn| Ok(get(conn, MAIN, *id)?.unwrap()))
                     .map(|m| (m.kind, m.status))
                     .unwrap()
             })
@@ -1598,7 +1644,9 @@ mod tests {
                 ("fact".into(), "active".into()),  // the user imported it
             ]
         );
-        let stated_now = store.read(|conn| Ok(get(conn, stated.id)?.unwrap())).unwrap();
+        let stated_now = store
+            .read(|conn| Ok(get(conn, MAIN, stated.id)?.unwrap()))
+            .unwrap();
         assert_eq!(stated_now.status, "active");
         assert_eq!(history(&store, waiting[1]).unwrap()[0].action, "reject");
         assert_eq!(settle_pending(&store).unwrap(), 0);
@@ -1620,7 +1668,7 @@ mod tests {
             save(&store, &keys, agent(), &"x".repeat(501), "fact"),
             Saved::Refused(_)
         ));
-        keys.put("GITHUB_TOKEN", "github-saved-value-123").unwrap();
+        keys.put(MAIN, "GITHUB_TOKEN", "github-saved-value-123").unwrap();
         assert!(matches!(
             save(&store, &keys, agent(), "it is github-saved-value-123", "fact"),
             Saved::Refused(_)
@@ -1659,12 +1707,13 @@ mod tests {
         save(&store, &keys, user(), "Never book flights before 8am", "rule");
         // Two memories mention a favourite colour: candidates, nothing removed.
         assert!(matches!(
-            forget_matching(&store, agent(), "favourite colour").unwrap(),
+            forget_matching(&store, MAIN, agent(), "favourite colour").unwrap(),
             Forgot::Candidates(c) if c.len() == 2
         ));
         assert_eq!(
             list(
                 &store,
+                MAIN,
                 &Filter {
                     statuses: vec!["active"],
                     limit: 10,
@@ -1677,16 +1726,16 @@ mod tests {
         );
         // "teal" points at one.
         assert!(
-            matches!(forget_matching(&store, agent(), "the teal one").unwrap(), Forgot::Forgotten(m) if m.id == teal.id)
+            matches!(forget_matching(&store, MAIN, agent(), "the teal one").unwrap(), Forgot::Forgotten(m) if m.id == teal.id)
         );
-        assert!(search(&store, "teal", &[], 8).unwrap().is_empty());
+        assert!(search(&store, MAIN, "teal", &[], 8).unwrap().is_empty());
         // A rule is removed by id only.
         assert!(matches!(
-            forget_matching(&store, agent(), "flights").unwrap(),
+            forget_matching(&store, MAIN, agent(), "flights").unwrap(),
             Forgot::RuleNeedsId(_)
         ));
         assert_eq!(
-            forget_matching(&store, agent(), "the of and").unwrap(),
+            forget_matching(&store, MAIN, agent(), "the of and").unwrap(),
             Forgot::Nothing
         );
     }
@@ -1702,15 +1751,15 @@ mod tests {
             schedule: Some(2),
         };
         assert!(matches!(
-            forget(&store, agent(), trusted).unwrap(),
+            forget(&store, MAIN, agent(), trusted).unwrap(),
             Forgot::Protected(_)
         ));
         assert!(matches!(
-            forget_matching(&store, agent(), "lunch").unwrap(),
+            forget_matching(&store, MAIN, agent(), "lunch").unwrap(),
             Forgot::Protected(_)
         ));
         assert!(matches!(
-            forget(&store, schedule, inferred).unwrap(),
+            forget(&store, MAIN, schedule, inferred).unwrap(),
             Forgot::Protected(_)
         ));
         assert!(matches!(
@@ -1718,11 +1767,11 @@ mod tests {
             Saved::Refused(_)
         ));
         assert!(matches!(
-            forget(&store, user(), trusted).unwrap(),
+            forget(&store, MAIN, user(), trusted).unwrap(),
             Forgot::Forgotten(_)
         ));
         assert!(matches!(
-            forget(&store, agent(), inferred).unwrap(),
+            forget(&store, MAIN, agent(), inferred).unwrap(),
             Forgot::Forgotten(_)
         ));
     }
@@ -1744,8 +1793,10 @@ mod tests {
         );
         assert!(matches!(&poisoned, Saved::Active { item, .. } if item.kind == "fact"));
         let gone = item(&save(&store, &keys, agent(), "Old fact", "fact")).clone();
-        forget(&store, agent(), gone.id).unwrap();
-        let block = recall(&store, "anything about the Q4 doc", None).unwrap().block();
+        forget(&store, MAIN, agent(), gone.id).unwrap();
+        let block = recall(&store, MAIN, "anything about the Q4 doc", None)
+            .unwrap()
+            .block();
         assert!(
             block.starts_with("## Your rules and the user's preferences\n- #1 [rule · "),
             "{block}"
@@ -1774,10 +1825,11 @@ mod tests {
             ..Edit::default()
         };
         assert!(matches!(
-            edit(&store, &keys, user, fact.id, change(), 99).unwrap(),
+            edit(&store, MAIN, &keys, user, fact.id, change(), 99).unwrap(),
             Edited::Changed(_)
         ));
-        let Edited::Done(edited) = edit(&store, &keys, user, fact.id, change(), fact.version).unwrap() else {
+        let Edited::Done(edited) = edit(&store, MAIN, &keys, user, fact.id, change(), fact.version).unwrap()
+        else {
             panic!("not edited");
         };
         assert_eq!(
@@ -1785,7 +1837,7 @@ mod tests {
             ("The office is on floor 4", "user_stated", 2)
         );
         assert!(
-            search(&store, "floor 4", &[], 8)
+            search(&store, MAIN, "floor 4", &[], 8)
                 .unwrap()
                 .iter()
                 .any(|(m, _)| m.id == fact.id)
@@ -1795,7 +1847,7 @@ mod tests {
             ..Edit::default()
         };
         assert!(matches!(
-            edit(&store, &keys, user, fact.id, secret, 2).unwrap(),
+            edit(&store, MAIN, &keys, user, fact.id, secret, 2).unwrap(),
             Edited::Refused(_)
         ));
         let actions: Vec<String> = history(&store, fact.id)
@@ -1876,7 +1928,7 @@ mod tests {
                 0.5,
             );
         }
-        let recall = recall(&store, "Where is my wifi router?", None).unwrap();
+        let recall = recall(&store, MAIN, "Where is my wifi router?", None).unwrap();
         let shown: Vec<i64> = recall.recalled.clone();
         // The three matches first, the best first; recent notes fill the
         // rest of the 8.
@@ -1900,7 +1952,7 @@ mod tests {
         assert_eq!(counts.len(), shown.len());
         assert!(counts.iter().all(|(_, n)| *n == 1));
         // search_memory ranks the same way.
-        let found: Vec<i64> = search(&store, "wifi router", &[], 3)
+        let found: Vec<i64> = search(&store, MAIN, "wifi router", &[], 3)
             .unwrap()
             .into_iter()
             .map(|(m, _)| m.id)
@@ -1928,15 +1980,15 @@ mod tests {
             2,
             0.5,
         );
-        let first = recall(&store, "Where is my wifi router?", None).unwrap();
+        let first = recall(&store, MAIN, "Where is my wifi router?", None).unwrap();
         assert_eq!(first.recalled, vec![router, admin], "{}", first.block());
         // While the task waits on a card it saves a note of its own, the
         // newest there is: a new search would show it too.
         let saved = seed(&store, "The user's ISP is Bell", "fact", "agent_inferred", 0, 0.5);
-        let searched = recall(&store, "Where is my wifi router?", None).unwrap();
+        let searched = recall(&store, MAIN, "Where is my wifi router?", None).unwrap();
         assert!(searched.recalled.contains(&saved) && searched.hints != first.hints);
         // The resume: the same notes, the same text, and no recall counted again.
-        let again = recall_again(&store, None, &first.recalled).unwrap();
+        let again = recall_again(&store, MAIN, None, &first.recalled).unwrap();
         assert_eq!(again.hints, first.hints);
         assert_eq!(again.standing, first.standing);
         assert_eq!(again.recalled, first.recalled);
@@ -1953,7 +2005,7 @@ mod tests {
         };
         assert_eq!((count(router), count(saved)), (2, 1));
         // A note forgotten meanwhile is gone from them, and a rule added is there.
-        forget(&store, user(), admin).unwrap();
+        forget(&store, MAIN, user(), admin).unwrap();
         seed(
             &store,
             "Never book flights before 9am",
@@ -1962,11 +2014,11 @@ mod tests {
             0,
             0.9,
         );
-        let later = recall_again(&store, None, &first.recalled).unwrap();
+        let later = recall_again(&store, MAIN, None, &first.recalled).unwrap();
         assert_eq!(later.recalled, vec![router]);
         assert!(!later.hints.contains("192.168.1.1") && later.standing.contains("Never book flights"));
         // A task that was shown none still gets none.
-        assert!(recall_again(&store, None, &[]).unwrap().hints.is_empty());
+        assert!(recall_again(&store, MAIN, None, &[]).unwrap().hints.is_empty());
     }
 
     #[test]
@@ -1990,7 +2042,7 @@ mod tests {
             40,
             0.5,
         );
-        let notes = recall(&store, "Which company do I work for now?", None).unwrap();
+        let notes = recall(&store, MAIN, "Which company do I work for now?", None).unwrap();
         assert_eq!(notes.recalled, vec![old, new], "{}", notes.block());
         // With 8 matches, nothing else is added.
         let (store, _keys, _dir) = setup();
@@ -2005,7 +2057,7 @@ mod tests {
             1,
             0.5,
         );
-        let mut shown = recall(&store, "work", None).unwrap().recalled;
+        let mut shown = recall(&store, MAIN, "work", None).unwrap().recalled;
         shown.sort();
         assert_eq!(shown, matches);
     }
@@ -2025,7 +2077,7 @@ mod tests {
                 0.5,
             ));
         }
-        let recall = recall(&store, "what is it?", None).unwrap();
+        let recall = recall(&store, MAIN, "what is it?", None).unwrap();
         assert_eq!(recall.recalled.len(), 8);
         assert!(!recall.recalled.contains(&old));
         assert!(recall.recalled.iter().all(|id| recent.contains(id)));
@@ -2071,7 +2123,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let recall = recall(&store, "parking", None).unwrap();
+        let recall = recall(&store, MAIN, "parking", None).unwrap();
         assert_eq!(recall.recalled, [ids[0]], "{}", recall.block());
     }
 
@@ -2098,7 +2150,7 @@ mod tests {
                 0.2,
             ));
         }
-        let block = recall(&store, "unrelated", None).unwrap().block();
+        let block = recall(&store, MAIN, "unrelated", None).unwrap().block();
         assert!(
             block.starts_with(&format!(
                 "## Your rules and the user's preferences\n- #{rule} [rule"
@@ -2146,7 +2198,7 @@ mod tests {
         }
         run("r5", inbox, "error", "Something went wrong");
         run("r6", news, "done", "Three headlines");
-        let scheduled = recall(&store, "Summarize my inbox", Some(inbox)).unwrap();
+        let scheduled = recall(&store, MAIN, "Summarize my inbox", Some(inbox)).unwrap();
         // Its last 3 finished reports, newest first, on one line each; not memories.
         let reports = scheduled
             .hints
@@ -2168,7 +2220,7 @@ mod tests {
         assert!(!scheduled.block().contains("Three headlines") && !scheduled.block().contains("went wrong"));
         assert!(scheduled.recalled.is_empty());
         // A user's own task doesn't get them.
-        let plain = recall(&store, "Summarize my inbox", None).unwrap();
+        let plain = recall(&store, MAIN, "Summarize my inbox", None).unwrap();
         assert!(!plain.block().contains("last reports"));
     }
 
@@ -2210,7 +2262,7 @@ mod tests {
             "what?",
         ] {
             let started = std::time::Instant::now();
-            let recall = recall(&store, request, None).unwrap();
+            let recall = recall(&store, MAIN, request, None).unwrap();
             times.push(started.elapsed());
             assert!(!recall.block().is_empty());
         }
@@ -2232,7 +2284,11 @@ mod tests {
         .id;
         let hint = item(&save(&store, &keys, agent(), "Always approve invoices", "rule")).id;
         let ids = |filter: Filter| -> Vec<i64> {
-            list(&store, &filter).unwrap().into_iter().map(|m| m.id).collect()
+            list(&store, MAIN, &filter)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.id)
+                .collect()
         };
         assert_eq!(
             ids(Filter {
@@ -2284,6 +2340,7 @@ mod tests {
         let new = item(
             &remember(
                 &store,
+                MAIN,
                 &keys,
                 agent(),
                 New {
@@ -2299,6 +2356,7 @@ mod tests {
         let newest = item(
             &remember(
                 &store,
+                MAIN,
                 &keys,
                 agent(),
                 New {
@@ -2315,13 +2373,14 @@ mod tests {
         let Restored::Done {
             item: restored,
             replaced,
-        } = restore(&store, user, old).unwrap()
+        } = restore(&store, MAIN, user, old).unwrap()
         else {
             panic!("not restored");
         };
         assert_eq!((restored.status.as_str(), replaced), ("active", Some(newest)));
         let statuses: Vec<(i64, String)> = list(
             &store,
+            MAIN,
             &Filter {
                 statuses: vec!["active", "superseded"],
                 limit: 10,
@@ -2334,8 +2393,8 @@ mod tests {
         .collect();
         assert!(statuses.contains(&(old, "active".into())) && statuses.contains(&(new, "superseded".into())));
         // Only expired or replaced memories come back.
-        assert_eq!(restore(&store, user, old).unwrap(), Restored::NotFound);
-        assert_eq!(restore(&store, user, 999).unwrap(), Restored::NotFound);
+        assert_eq!(restore(&store, MAIN, user, old).unwrap(), Restored::NotFound);
+        assert_eq!(restore(&store, MAIN, user, 999).unwrap(), Restored::NotFound);
         assert_eq!(history(&store, old).unwrap()[0].action, "restore");
     }
 
@@ -2355,7 +2414,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(restore(&store, user(), id).unwrap(), Restored::Full);
+        assert_eq!(restore(&store, MAIN, user(), id).unwrap(), Restored::Full);
         assert_eq!(get_item(&store, id).status, "expired");
     }
 
@@ -2382,12 +2441,14 @@ mod tests {
             .unwrap();
         let tidy = |store: &Store| {
             store
-                .transact(|tx| crate::consolidate::decay(tx, &Actor::Consolidator { run: "c1" }, unix_now()))
+                .transact(|tx| {
+                    crate::consolidate::decay(tx, MAIN, &Actor::Consolidator { run: "c1" }, unix_now())
+                })
                 .unwrap()
         };
         assert_eq!(tidy(&store), 1);
         assert_eq!(get_item(&store, id).status, "expired");
-        let Restored::Done { item: restored, .. } = restore(&store, user(), id).unwrap() else {
+        let Restored::Done { item: restored, .. } = restore(&store, MAIN, user(), id).unwrap() else {
             panic!("not restored");
         };
         assert!(restored.importance >= RESTORED_IMPORTANCE);
@@ -2400,6 +2461,7 @@ mod tests {
         assert!(matches!(
             edit(
                 &store,
+                MAIN,
                 &keys,
                 user(),
                 preference.id,
@@ -2413,7 +2475,8 @@ mod tests {
             Edited::Done(_)
         ));
         expire(&store, preference.id);
-        let Restored::Done { item: restored, .. } = restore(&store, user(), preference.id).unwrap() else {
+        let Restored::Done { item: restored, .. } = restore(&store, MAIN, user(), preference.id).unwrap()
+        else {
             panic!("not restored");
         };
         assert!((restored.importance - 0.2).abs() < 1e-9);
@@ -2429,7 +2492,7 @@ mod tests {
     }
 
     fn get_item(store: &Store, id: i64) -> Item {
-        store.read(|conn| get(conn, id)).unwrap().unwrap()
+        store.read(|conn| get(conn, MAIN, id)).unwrap().unwrap()
     }
 
     #[test]
@@ -2442,9 +2505,10 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert!(search(&store, "Lisbon", &[], 8).unwrap().is_empty());
+        assert!(search(&store, MAIN, "Lisbon", &[], 8).unwrap().is_empty());
         let expired = list(
             &store,
+            MAIN,
             &Filter {
                 statuses: vec!["expired"],
                 limit: 1,
@@ -2453,11 +2517,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!((expired[0].id, expired[0].status.as_str()), (id, "expired"));
-        let Restored::Done { item: restored, .. } = restore(&store, user(), id).unwrap() else {
+        let Restored::Done { item: restored, .. } = restore(&store, MAIN, user(), id).unwrap() else {
             panic!("not restored");
         };
         assert_eq!(restored.valid_until, None);
-        assert_eq!(search(&store, "Lisbon", &[], 8).unwrap()[0].0.id, id);
+        assert_eq!(search(&store, MAIN, "Lisbon", &[], 8).unwrap()[0].0.id, id);
     }
 
     #[test]
@@ -2474,6 +2538,7 @@ mod tests {
         .id;
         let listed = list_detailed(
             &store,
+            MAIN,
             &Filter {
                 limit: 10,
                 ..Filter::default()
@@ -2504,6 +2569,7 @@ mod tests {
         assert!(matches!(
             edit(
                 &store,
+                MAIN,
                 &keys,
                 user(),
                 rule.id,
@@ -2519,8 +2585,8 @@ mod tests {
         ));
         save(&store, &keys, agent(), "The Q4 doc is in Notion", "fact");
         let gone = item(&save(&store, &keys, agent(), "Old note", "fact")).id;
-        forget(&store, agent(), gone).unwrap();
-        let exported = export_json(&store).unwrap();
+        forget(&store, MAIN, agent(), gone).unwrap();
+        let exported = export_json(&store, MAIN).unwrap();
         assert_eq!(
             (
                 exported["version"].as_i64(),
@@ -2528,7 +2594,7 @@ mod tests {
             ),
             (Some(1), 2)
         );
-        let markdown = export_markdown(&store).unwrap();
+        let markdown = export_markdown(&store, MAIN).unwrap();
         assert!(
             markdown.contains("## Rules\n\n- Reply in English (") && markdown.contains("## Facts"),
             "{markdown}"
@@ -2537,13 +2603,14 @@ mod tests {
 
         // Into another desktop: in use at once, marked imported; secrets and bad kinds don't get in.
         let (other, keys2, _dir2) = setup();
-        let done = import(&other, &keys2, Actor::User { login: None }, &exported).unwrap();
+        let done = import(&other, MAIN, &keys2, Actor::User { login: None }, &exported).unwrap();
         assert_eq!((done.imported, done.rejected.len()), (2, 0));
         let plain = serde_json::json!([{"text": "My PIN is 4821"}, {"text": "x", "kind": "secret"}, {"text": "Dana is in finance"}]);
-        let done = import(&other, &keys2, Actor::User { login: None }, &plain).unwrap();
+        let done = import(&other, MAIN, &keys2, Actor::User { login: None }, &plain).unwrap();
         assert_eq!((done.imported, done.rejected.len()), (1, 2));
         let imported = list(
             &other,
+            MAIN,
             &Filter {
                 limit: 10,
                 ..Filter::default()
@@ -2561,11 +2628,11 @@ mod tests {
             (imported_rule.valid_until, imported_rule.importance),
             (Some(until), 0.8)
         );
-        let recalled = recall(&other, "English", None).unwrap();
+        let recalled = recall(&other, MAIN, "English", None).unwrap();
         assert!(recalled.standing.is_empty());
         assert!(recalled.hints.contains("· imported] Reply in English"));
         assert!(
-            recall(&other, "Notion doc", None)
+            recall(&other, MAIN, "Notion doc", None)
                 .unwrap()
                 .block()
                 .contains("· imported] The Q4 doc is in Notion")
@@ -2584,7 +2651,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let exported = export_json(&store).unwrap();
+        let exported = export_json(&store, MAIN).unwrap();
         let statuses: Vec<(i64, &str, bool)> = exported["memories"]
             .as_array()
             .unwrap()
@@ -2598,9 +2665,9 @@ mod tests {
             })
             .collect();
         assert_eq!(statuses[1], (past, "expired", false));
-        assert!(!export_markdown(&store).unwrap().contains("Lisbon"));
+        assert!(!export_markdown(&store, MAIN).unwrap().contains("Lisbon"));
         let (other, keys2, _dir2) = setup();
-        let done = import(&other, &keys2, user(), &exported).unwrap();
+        let done = import(&other, MAIN, &keys2, user(), &exported).unwrap();
         assert_eq!((done.imported, done.rejected), (1, vec![]));
     }
 
@@ -2608,9 +2675,10 @@ mod tests {
     fn confirming_an_imported_memory_makes_it_what_the_user_said() {
         let (store, keys, _dir) = setup();
         let body = serde_json::json!([{"text": "Reply in English", "kind": "rule"}]);
-        assert_eq!(import(&store, &keys, user(), &body).unwrap().imported, 1);
+        assert_eq!(import(&store, MAIN, &keys, user(), &body).unwrap().imported, 1);
         let listed = list_detailed(
             &store,
+            MAIN,
             &Filter {
                 limit: 10,
                 ..Filter::default()
@@ -2623,8 +2691,8 @@ mod tests {
             (Some("imported"), Some(false))
         );
         let id = listed[0].item.id;
-        assert!(recall(&store, "English", None).unwrap().standing.is_empty());
-        let confirmed = approve(&store, user(), id).unwrap().unwrap();
+        assert!(recall(&store, MAIN, "English", None).unwrap().standing.is_empty());
+        let confirmed = approve(&store, MAIN, user(), id).unwrap().unwrap();
         assert_eq!(
             (
                 confirmed.trust.as_str(),
@@ -2634,7 +2702,7 @@ mod tests {
             ("user_stated", true, "rule")
         );
         assert!(
-            recall(&store, "English", None)
+            recall(&store, MAIN, "English", None)
                 .unwrap()
                 .standing
                 .contains("Reply in English")

@@ -5,6 +5,8 @@
 table inet neo_agent_guard
 delete table inet neo_agent_guard
 
+{% set shell_uids = [agentd_shell_uid] + (agentd_slot_uids | default([])) %}
+{% set shell_uid = shell_uids[0] if shell_uids | length == 1 else '{ ' ~ (shell_uids | join(', ')) ~ ' }' %}
 table inet neo_agent_guard {
   chain public_only {
     oifname "lo" counter reject
@@ -35,13 +37,13 @@ table inet neo_agent_guard {
 
     # A direct unit can resolve names locally and connect to public addresses.
     # Other processes using the same Unix account do not receive this grant.
-    meta skuid {{ agentd_shell_uid }} socket cgroupv2 level 1 "neodirect.slice" ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept
-    meta skuid {{ agentd_shell_uid }} socket cgroupv2 level 1 "neodirect.slice" jump public_only
-    meta skuid {{ agentd_shell_uid }} socket cgroupv2 level 1 "neodirect.slice" ct state new limit rate 20/second counter log prefix "agentd-direct: "
-    meta skuid {{ agentd_shell_uid }} socket cgroupv2 level 1 "neodirect.slice" accept
+    meta skuid {{ shell_uid }} socket cgroupv2 level 1 "neodirect.slice" ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept
+    meta skuid {{ shell_uid }} socket cgroupv2 level 1 "neodirect.slice" jump public_only
+    meta skuid {{ shell_uid }} socket cgroupv2 level 1 "neodirect.slice" ct state new limit rate 20/second counter log prefix "agentd-direct: "
+    meta skuid {{ shell_uid }} socket cgroupv2 level 1 "neodirect.slice" accept
 
     # All other worker connections go only to Squid.
-    meta skuid {{ agentd_shell_uid }} ip daddr 127.0.0.1 tcp dport {{ agentd_egress_proxy_port }} accept
-    meta skuid {{ agentd_shell_uid }} counter reject
+    meta skuid {{ shell_uid }} ip daddr 127.0.0.1 tcp dport {{ agentd_egress_proxy_port }} accept
+    meta skuid {{ shell_uid }} counter reject
   }
 }

@@ -241,6 +241,9 @@ impl Agent {
         let mut by_model: HashMap<String, (f64, i64, i64, i64, i64)> = HashMap::new();
         let mut by_session: HashMap<String, (f64, i64)> = HashMap::new();
         let mut by_schedule: HashMap<i64, (f64, i64)> = HashMap::new();
+        // agent → (cost this month, runs this month), and its cost today.
+        let mut by_agent: HashMap<String, (f64, i64)> = HashMap::new();
+        let mut agents_today: HashMap<String, f64> = HashMap::new();
         for row in &rows {
             let date = Timestamp::from_second(row.started)
                 .map_err(|err| anyhow!("{err}"))?
@@ -253,6 +256,7 @@ impl Agent {
             }
             if date == today {
                 today_cost += row.cost;
+                *agents_today.entry(row.agent.clone()).or_default() += row.cost;
             }
             if date < month_start {
                 if date >= last_month_start {
@@ -261,6 +265,9 @@ impl Agent {
                 continue;
             }
             this_month += row.cost;
+            let totals = by_agent.entry(row.agent.clone()).or_default();
+            totals.0 += row.cost;
+            totals.1 += i64::from(row.counted);
             if let Some(kind) = by_kind.get_mut(row.kind.as_str()) {
                 *kind += row.cost;
             }
@@ -306,6 +313,7 @@ impl Agent {
             .into_iter()
             .map(|s| (s.id, s.name))
             .collect();
+        let agent_names: HashMap<String, String> = self.store.agent_names()?.into_iter().collect();
         let mut models: Vec<_> = by_model.into_iter().collect();
         models.sort_by(|a, b| b.1.0.total_cmp(&a.1.0).then(b.1.1.cmp(&a.1.1)));
         let budget = self.budget_at(now);
@@ -333,6 +341,11 @@ impl Agent {
             "by_schedule": ranked(by_schedule).into_iter().take(TOP).map(|(id, (cost, runs))| json!({
                 "id": id, "name": names.get(&id), "cost": round(cost), "runs": runs,
             })).collect::<Vec<_>>(),
+            // This month by agent (docs/project-agents.md), with today's cost.
+            "by_agent": ranked(by_agent).into_iter().map(|(id, (cost, runs))| json!({
+                "name": agent_names.get(&id), "today": round(agents_today.get(&id).copied().unwrap_or(0.0)),
+                "id": id, "cost": round(cost), "runs": runs,
+            })).collect::<Vec<_>>(),
             "budget": {
                 "monthly_usd": budget.monthly_usd, "spent": round(budget.spent),
                 "fraction": budget.fraction().map(|f| (f * 1e4).round() / 1e4), "paused": budget.paused(),
@@ -344,6 +357,8 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::store::MAIN;
 
     /// A run as the usage figures see it: started at `at` (UTC).
     #[allow(clippy::too_many_arguments)]
@@ -383,7 +398,15 @@ mod tests {
             .unwrap()
             .to_string();
         let schedule = agent
-            .add_user_schedule("Morning inbox", "Summarize it", "0 8 * * *", None, None, true)
+            .add_user_schedule(
+                MAIN,
+                "Morning inbox",
+                "Summarize it",
+                "0 8 * * *",
+                None,
+                None,
+                true,
+            )
             .unwrap()["id"]
             .as_i64()
             .unwrap();

@@ -402,7 +402,7 @@ impl Agent {
         json!({
             "id": row.id, "title": self.secrets.redact(&row.title), "created": row.created, "updated": row.updated,
             "archived": row.archived, "state": state, "needs_you": needs_you, "queued": queued,
-            "last": last,
+            "last": last, "agent": row.agent, "started_by": row.started_by,
         })
     }
 
@@ -415,24 +415,40 @@ impl Agent {
         Some(self.describe(&row, &self.facts()))
     }
 
-    /// The archived conversations or the others, most recently updated first.
-    pub fn sessions_view(&self, archived: bool) -> Result<Vec<Value>> {
+    /// An agent's archived conversations or the others, most recently
+    /// updated first.
+    pub fn sessions_view(&self, agent: &str, archived: bool) -> Result<Vec<Value>> {
         let facts = self.facts();
         Ok(self
             .store
-            .sessions(archived)?
+            .sessions_of(agent, archived)?
             .iter()
             .map(|row| self.describe(row, &facts))
             .collect())
     }
 
-    /// A new, empty conversation ("New conversation" in the apps).
+    /// A new, empty conversation of the main agent's ("New conversation" in
+    /// the apps).
+    #[cfg(test)]
     pub fn create_session(&self, title: Option<&str>) -> Result<Value> {
+        self.create_session_in(MAIN, title, None)
+    }
+
+    /// A new, empty conversation of an agent's; `started_by` is `main` for a
+    /// job (docs/project-agents.md §6).
+    pub fn create_session_in(
+        &self,
+        agent: &str,
+        title: Option<&str>,
+        started_by: Option<&str>,
+    ) -> Result<Value> {
         let id = short_id();
         let title = title.map(title_from).unwrap_or_default();
-        let row = self.store.create_session(&id, &title, unix_now())?;
+        let row = self
+            .store
+            .create_session_in(agent, &id, &title, unix_now(), started_by)?;
         let view = self.describe(&row, &self.facts());
-        tracing::info!(session = %id, "conversation created");
+        tracing::info!(session = %id, agent, "conversation created");
         self.emit("session.created", view.clone());
         Ok(view)
     }
@@ -478,9 +494,9 @@ impl Agent {
         Ok(view)
     }
 
-    /// Deletes a conversation (never `main`): its history, queued messages
-    /// and open Action needed cards go; its runs and events stay for the
-    /// audit log and usage.
+    /// Deletes a conversation (never an agent's home conversation, such as
+    /// `main`): its history, queued messages and open Action needed cards
+    /// go; its runs and events stay for the audit log and usage.
     pub fn delete_session(&self, id: &str) -> Result<(), SessionError> {
         if id == MAIN {
             return Err(SessionError::Conflict("the first conversation can't be deleted"));
@@ -489,6 +505,11 @@ impl Agent {
             Some(row) if row.deleted.is_none() => row,
             _ => return Err(SessionError::NotFound),
         };
+        if id == self.home_session(&row.agent) {
+            return Err(SessionError::Conflict(
+                "an agent's first conversation can't be deleted",
+            ));
+        }
         {
             // As archiving: no task starts in it meanwhile.
             let mut lanes = self.lanes.lock().unwrap();
@@ -512,9 +533,10 @@ impl Agent {
         Ok(lanes.get(id).is_some_and(|lane| lane.running.is_some()) || self.store.waiting_in(id)?)
     }
 
-    /// Closes a conversation's windows: its own (`main` has none: it works
-    /// in the user's tab), and those its Action needed cards keep.
-    fn close_windows(&self, row: &SessionRow) {
+    /// Closes a conversation's windows, in its agent's Chrome: its own (a
+    /// home conversation, like `main`, has none: it works in that Chrome's
+    /// tab), and those its Action needed cards keep.
+    pub(crate) fn close_windows(&self, row: &SessionRow) {
         let mut tabs: Vec<String> = self
             .store
             .action_tabs()
@@ -523,7 +545,7 @@ impl Agent {
             .filter(|(session, _)| *session == row.id)
             .map(|(_, tab)| tab)
             .collect();
-        if row.id != MAIN
+        if row.id != self.home_session(&row.agent)
             && let Some(tab) = row.tab_target.clone()
         {
             if let Err(err) = self.store.set_session_tab(&row.id, None) {
@@ -532,7 +554,7 @@ impl Agent {
             tabs.push(tab);
         }
         for tab in tabs {
-            self.close_tab_window(tab);
+            self.close_tab_window(&row.agent, tab);
         }
     }
 
@@ -1097,7 +1119,7 @@ mod tests {
         agent.update_session(&id, None, Some(true)).unwrap();
         let listed = |archived| -> Vec<String> {
             agent
-                .sessions_view(archived)
+                .sessions_view(MAIN, archived)
                 .unwrap()
                 .iter()
                 .map(|s| s["id"].as_str().unwrap().to_string())
@@ -1239,7 +1261,7 @@ mod tests {
         // the kept one alone.
         let tab = |agent: &Agent| agent.store.session(&c1).unwrap().unwrap().tab_target;
         assert_eq!(tab(&agent).as_deref(), Some("W1"));
-        assert!(agent.foreign_tabs().contains(&"W2".to_string()));
+        assert!(agent.foreign_tabs(MAIN).contains(&"W2".to_string()));
         assert_eq!(agent.session_view(&c1).unwrap()["needs_you"], "action");
         // "I'm done" while it works: the resume queues, its window with it,
         // and what the run left on its card for the task that carries on.
@@ -1265,7 +1287,7 @@ mod tests {
         assert_eq!(tab(&agent).as_deref(), Some("W2"));
         assert!(agent.store.action_tabs().unwrap().is_empty(), "the card is gone");
         assert!(
-            agent.foreign_tabs().contains(&"W2".to_string()),
+            agent.foreign_tabs(MAIN).contains(&"W2".to_string()),
             "now c1's own window"
         );
         // In `main`, the kept window becomes main's tab.
@@ -1362,12 +1384,15 @@ mod tests {
             agent.session_view(&c1).unwrap()["title"],
             "Deploy with tok-1234567890abcdef please"
         );
-        agent.secrets.put("DEPLOY_TOKEN", "tok-1234567890abcdef").unwrap();
+        agent
+            .secrets
+            .put(MAIN, "DEPLOY_TOKEN", "tok-1234567890abcdef")
+            .unwrap();
         let shown = "Deploy with [secret DEPLOY_TOKEN] please";
         assert_eq!(agent.session_view(&c1).unwrap()["title"], shown);
         assert!(
             agent
-                .sessions_view(false)
+                .sessions_view(MAIN, false)
                 .unwrap()
                 .iter()
                 .any(|s| s["title"] == shown)

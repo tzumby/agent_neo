@@ -36,6 +36,13 @@ pub fn router(agent: Arc<Agent>) -> Router {
         .route("/api/v1/approvals/{id}", post(answer_approval))
         .route("/api/v1/actions/{id}", post(resolve_action))
         .route("/api/v1/stop", post(stop))
+        .route("/api/v1/agents", get(list_agents).post(create_agent))
+        .route(
+            "/api/v1/agents/{id}",
+            get(get_agent).patch(update_agent).delete(delete_agent),
+        )
+        .route("/api/v1/agents/{id}/browser/front", post(agent_browser_front))
+        .route("/api/v1/pending", get(pending_cards))
         .route("/api/v1/sessions", get(list_sessions).post(create_session))
         .route(
             "/api/v1/sessions/{id}",
@@ -95,6 +102,34 @@ fn caller(headers: &HeaderMap) -> Option<String> {
 
 fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({"error": message}))).into_response()
+}
+
+/// `?agent=`: which agent a request is about (docs/project-agents.md §9.2).
+#[derive(Deserialize, Default)]
+struct AgentQuery {
+    agent: Option<String>,
+}
+
+/// The agent a request is for (the main agent without one), or 404.
+// The error is the reply itself, as handlers return it.
+#[allow(clippy::result_large_err)]
+fn agent_for(agent: &Agent, id: Option<&str>) -> Result<String, Response> {
+    let id = id.map(str::trim).filter(|id| !id.is_empty()).unwrap_or(MAIN);
+    match agent.store.agent(id) {
+        Ok(Some(row)) if row.deleted.is_none() => Ok(row.id),
+        Ok(_) => Err(error(StatusCode::NOT_FOUND, "no such agent")),
+        Err(err) => Err(error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}"))),
+    }
+}
+
+/// The agent a memory is whose, for the apps' edits by id (404 for none).
+#[allow(clippy::result_large_err)]
+fn memory_owner(agent: &Agent, id: i64) -> Result<String, Response> {
+    match memory::owner(&agent.store, id) {
+        Ok(Some(owner)) => Ok(owner),
+        Ok(None) => Err(error(StatusCode::NOT_FOUND, "no such memory")),
+        Err(err) => Err(error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())),
+    }
 }
 
 /// What `stage` is worked out from, across every conversation.
@@ -205,6 +240,7 @@ async fn status(State(agent): App) -> Json<Value> {
         "busy": agent.is_busy(),
         // How many conversations work and wait, and how many messages wait.
         "sessions": agent.sessions_status(),
+        "agents": agent.agents_status(),
         "budget": agent.budget().json(),
         "background": {
             "running": agent.background_run().map(|(task, schedule)| json!({"task": task, "schedule": schedule})),
@@ -529,17 +565,136 @@ async fn stop(State(agent): App) -> Json<Value> {
     Json(agent.stop(MAIN).json())
 }
 
+// --- Agents (docs/project-agents.md) ----------------------------------------------
+
+fn agent_error(err: crate::agents::AgentError) -> Response {
+    use crate::agents::AgentError;
+    match err {
+        AgentError::Invalid(problem) => error(StatusCode::BAD_REQUEST, &problem),
+        AgentError::Conflict(problem) => error(StatusCode::CONFLICT, &problem),
+        AgentError::NotFound => error(StatusCode::NOT_FOUND, "no such agent"),
+        AgentError::Unavailable(problem) => error(StatusCode::SERVICE_UNAVAILABLE, &problem),
+        AgentError::Failed(err) => {
+            tracing::error!(err = %format!("{err:#}"), "an agent request failed");
+            error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}"))
+        }
+    }
+}
+
+/// The agents, the main agent first, and the slots left.
+async fn list_agents(State(agent): App) -> Response {
+    match agent.agents_view().await {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct NewAgent {
+    name: String,
+    color: String,
+    #[serde(default)]
+    purpose: String,
+}
+
+/// "New agent": takes a slot and starts its Chrome.
+async fn create_agent(State(agent): App, headers: HeaderMap, Json(body): Json<NewAgent>) -> Response {
+    match agent
+        .create_agent(&body.name, &body.color, &body.purpose, caller(&headers))
+        .await
+    {
+        Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),
+        Err(err) => agent_error(err),
+    }
+}
+
+async fn get_agent(State(agent): App, Path(id): Path<String>) -> Response {
+    match agent.agent_view(&id).await {
+        Some(view) => Json(view).into_response(),
+        None => error(StatusCode::NOT_FOUND, "no such agent"),
+    }
+}
+
+#[derive(Deserialize)]
+struct AgentPatch {
+    name: Option<String>,
+    color: Option<String>,
+    purpose: Option<String>,
+    /// `{"sites": [...]}`: what it may do without asking (§7.3).
+    allowance: Option<Value>,
+}
+
+async fn update_agent(
+    State(agent): App,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<AgentPatch>,
+) -> Response {
+    let change = crate::agents::AgentChange {
+        name: body.name,
+        color: body.color,
+        purpose: body.purpose,
+        allowance: body.allowance,
+    };
+    match agent.update_agent(&id, change, caller(&headers)).await {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => agent_error(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteAgent {
+    /// The agent's name, typed by the user.
+    #[serde(default)]
+    confirm: String,
+}
+
+async fn delete_agent(
+    State(agent): App,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Option<Json<DeleteAgent>>,
+) -> Response {
+    let confirm = body.map(|Json(body)| body.confirm).unwrap_or_default();
+    match agent.delete_agent(&id, &confirm, caller(&headers)).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => agent_error(err),
+    }
+}
+
+/// Brings an agent's Chrome to the front of the screen, for Take over.
+async fn agent_browser_front(State(agent): App, Path(id): Path<String>) -> Response {
+    match agent.browser_front(&id).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(err) => agent_error(err),
+    }
+}
+
+/// Every open card of every agent ("Needs you").
+async fn pending_cards(State(agent): App) -> Response {
+    match agent.pending_view() {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
+    }
+}
+
 #[derive(Deserialize)]
 struct ArchivedQuery {
     /// `1`: the archived conversations instead.
     archived: Option<String>,
+    /// Whose (the main agent's without it).
+    agent: Option<String>,
 }
 
-/// The conversations, most recently updated first, and how many may work
-/// at once.
+/// An agent's conversations, most recently updated first, and how many may
+/// work at once.
 async fn list_sessions(State(agent): App, Query(query): Query<ArchivedQuery>) -> Response {
     let archived = matches!(query.archived.as_deref(), Some("1" | "true"));
-    match agent.sessions_view(archived) {
+    let owner = match agent_for(&agent, query.agent.as_deref()) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    match agent.sessions_view(&owner, archived) {
         Ok(sessions) => {
             Json(json!({"sessions": sessions, "running_limit": agent.cfg.max_parallel_tasks})).into_response()
         }
@@ -551,12 +706,19 @@ async fn list_sessions(State(agent): App, Query(query): Query<ArchivedQuery>) ->
 struct NewSession {
     #[serde(default)]
     title: Option<String>,
+    /// Whose (the main agent's without it).
+    #[serde(default)]
+    agent: Option<String>,
 }
 
-/// "New conversation": an empty one.
+/// "New conversation": an empty one, of an agent's.
 async fn create_session(State(agent): App, body: Option<Json<NewSession>>) -> Response {
-    let title = body.and_then(|Json(body)| body.title);
-    match agent.create_session(title.as_deref()) {
+    let (title, owner) = body.map_or((None, None), |Json(body)| (body.title, body.agent));
+    let owner = match agent_for(&agent, owner.as_deref()) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    match agent.create_session_in(&owner, title.as_deref(), None) {
         Ok(session) => (StatusCode::CREATED, Json(session)).into_response(),
         Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
     }
@@ -660,6 +822,8 @@ struct MemoryQuery {
     /// Memory v2: full-text query.
     q: Option<String>,
     limit: Option<i64>,
+    /// Whose (the main agent's without it).
+    agent: Option<String>,
 }
 
 fn comma_list(text: &Option<String>) -> Vec<&str> {
@@ -675,6 +839,10 @@ fn comma_list(text: &Option<String>) -> Vec<&str> {
 /// v2 lists active items by default, with all their fields (v1's included).
 async fn memories(State(agent): App, Query(query): Query<MemoryQuery>) -> Response {
     let limit = query.limit.unwrap_or(500);
+    let owner = match agent_for(&agent, query.agent.as_deref()) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
     if agent.cfg.memory_v2 {
         let filter = memory::Filter {
             statuses: comma_list(&query.status),
@@ -682,10 +850,14 @@ async fn memories(State(agent): App, Query(query): Query<MemoryQuery>) -> Respon
             query: query.q.as_deref(),
             limit,
         };
-        return match memory::list_detailed(&agent.store, &filter) {
+        return match memory::list_detailed(&agent.store, &owner, &filter) {
             Ok(memories) => Json(json!({"memories": memories})).into_response(),
             Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
         };
+    }
+    // Memory v1 is the main agent's only.
+    if owner != MAIN {
+        return Json(json!({"memories": []})).into_response();
     }
     match agent.store.memories(limit.clamp(1, 500)) {
         Ok(memories) => Json(json!({"memories": memories})).into_response(),
@@ -695,13 +867,17 @@ async fn memories(State(agent): App, Query(query): Query<MemoryQuery>) -> Respon
 
 /// Memory v2: consolidate now rather than 10 minutes after the last task
 /// (it still waits for a running task to end).
-async fn consolidate_now(State(agent): App, headers: HeaderMap) -> Response {
+async fn consolidate_now(State(agent): App, headers: HeaderMap, Query(query): Query<AgentQuery>) -> Response {
     if !agent.cfg.memory_v2 {
         return v2_off();
     }
-    let waiting = crate::consolidate::batch(&agent.store).map_or(0, |runs| runs.len());
+    let owner = match agent_for(&agent, query.agent.as_deref()) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    let waiting = crate::consolidate::batch(&agent.store, &owner).map_or(0, |runs| runs.len());
     let now = crate::memory::unix_now();
-    match agent.enqueue("consolidate", "main", &json!({}), now) {
+    match agent.enqueue("consolidate", &owner, &json!({}), now) {
         Ok(()) => {
             tracing::info!(by = ?caller(&headers), waiting, "consolidation requested");
             Json(json!({"ok": true, "tasks": waiting, "mode": crate::consolidate::mode(&agent.store).name()}))
@@ -737,7 +913,16 @@ async fn restore_memory(State(agent): App, Path(id): Path<i64>, headers: HeaderM
         return v2_off();
     }
     let by = caller(&headers);
-    match memory::restore(&agent.store, memory::Actor::User { login: by.as_deref() }, id) {
+    let owner = match memory_owner(&agent, id) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    match memory::restore(
+        &agent.store,
+        &owner,
+        memory::Actor::User { login: by.as_deref() },
+        id,
+    ) {
         Ok(memory::Restored::Done { item, replaced }) => {
             agent.emit(
                 "memory.updated",
@@ -770,6 +955,7 @@ async fn restore_memory(State(agent): App, Path(id): Path<i64>, headers: HeaderM
 #[derive(Deserialize)]
 struct ExportQuery {
     format: Option<String>,
+    agent: Option<String>,
 }
 
 /// Memory v2: every memory as JSON (for an import), or the active ones as
@@ -778,12 +964,16 @@ async fn export_memory(State(agent): App, Query(query): Query<ExportQuery>) -> R
     if !agent.cfg.memory_v2 {
         return v2_off();
     }
+    let owner = match agent_for(&agent, query.agent.as_deref()) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
     match query.format.as_deref().unwrap_or("json") {
-        "markdown" => match memory::export_markdown(&agent.store) {
+        "markdown" => match memory::export_markdown(&agent.store, &owner) {
             Ok(text) => ([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], text).into_response(),
             Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
         },
-        "json" => match memory::export_json(&agent.store) {
+        "json" => match memory::export_json(&agent.store, &owner) {
             Ok(value) => Json(value).into_response(),
             Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
         },
@@ -793,13 +983,23 @@ async fn export_memory(State(agent): App, Query(query): Query<ExportQuery>) -> R
 
 /// Memory v2: imports a JSON export (its active memories) or a list of
 /// `{text, kind?}`.
-async fn import_memory(State(agent): App, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+async fn import_memory(
+    State(agent): App,
+    headers: HeaderMap,
+    Query(query): Query<AgentQuery>,
+    Json(body): Json<Value>,
+) -> Response {
     if !agent.cfg.memory_v2 {
         return v2_off();
     }
+    let owner = match agent_for(&agent, query.agent.as_deref()) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
     let by = caller(&headers);
     match memory::import(
         &agent.store,
+        &owner,
         &agent.secrets,
         memory::Actor::User { login: by.as_deref() },
         &body,
@@ -814,9 +1014,18 @@ async fn import_memory(State(agent): App, headers: HeaderMap, Json(body): Json<V
 
 async fn forget_memory(State(agent): App, Path(id): Path<i64>, headers: HeaderMap) -> Response {
     let by = caller(&headers);
-    match memory::forget(&agent.store, memory::Actor::User { login: by.as_deref() }, id) {
+    let owner = match memory_owner(&agent, id) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    match memory::forget(
+        &agent.store,
+        &owner,
+        memory::Actor::User { login: by.as_deref() },
+        id,
+    ) {
         Ok(memory::Forgot::Forgotten(_)) => {
-            agent.emit("memory.forgotten", json!({"id": id, "by": by}));
+            agent.emit("memory.forgotten", json!({"id": id, "by": by, "agent": owner}));
             Json(json!({"ok": true})).into_response()
         }
         Ok(_) => error(StatusCode::NOT_FOUND, "no such memory"),
@@ -828,7 +1037,16 @@ async fn forget_memory(State(agent): App, Path(id): Path<i64>, headers: HeaderMa
 /// they said.
 async fn confirm_memory(State(agent): App, Path(id): Path<i64>, headers: HeaderMap) -> Response {
     let by = caller(&headers);
-    match memory::approve(&agent.store, memory::Actor::User { login: by.as_deref() }, id) {
+    let owner = match memory_owner(&agent, id) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    match memory::approve(
+        &agent.store,
+        &owner,
+        memory::Actor::User { login: by.as_deref() },
+        id,
+    ) {
         Ok(Some(item)) => {
             agent.emit("memory.confirmed", json!({"id": id, "by": by}));
             Json(json!({"ok": true, "memory": item})).into_response()
@@ -882,8 +1100,13 @@ async fn edit_memory(
         importance: body.importance,
     };
     let actor = memory::Actor::User { login: by.as_deref() };
+    let owner = match memory_owner(&agent, id) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
     match memory::edit(
         &agent.store,
+        &owner,
         &agent.secrets,
         actor,
         id,
@@ -932,6 +1155,9 @@ struct NewSchedule {
     /// set it up, so its runs don't wait for them (§6.14).
     #[serde(default = "run_without_asking")]
     auto_approve: bool,
+    /// Whose (the main agent's without it).
+    #[serde(default)]
+    agent: Option<String>,
 }
 
 fn run_without_asking() -> bool {
@@ -966,7 +1192,12 @@ async fn add_schedule(State(agent): App, headers: HeaderMap, Json(body): Json<Ne
         (Some(timezone), Some(offset)) => crate::clock::UserClock::from_app(timezone, offset),
         _ => None,
     };
+    let owner = match agent_for(&agent, body.agent.as_deref()) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
     match agent.add_user_schedule(
+        &owner,
         &body.name,
         &body.prompt,
         &body.cron,
@@ -979,8 +1210,13 @@ async fn add_schedule(State(agent): App, headers: HeaderMap, Json(body): Json<Ne
     }
 }
 
-async fn schedules(State(agent): App) -> Response {
-    match agent.store.schedules() {
+/// An agent's schedules (the main agent's without `agent`).
+async fn schedules(State(agent): App, Query(query): Query<AgentQuery>) -> Response {
+    let owner = match agent_for(&agent, query.agent.as_deref()) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    match agent.store.schedules_of(&owner) {
         Ok(schedules) => {
             let schedules: Vec<Value> = schedules.iter().map(schedule::json).collect();
             Json(json!({"schedules": schedules})).into_response()
@@ -1249,8 +1485,12 @@ async fn delete_model_key(State(agent): App, Path(provider): Path<String>, heade
     }
 }
 
-async fn list_secrets(State(agent): App) -> Json<Value> {
-    Json(json!({"secrets": agent.secret_infos()}))
+/// An agent's keys (the main agent's without `agent`).
+async fn list_secrets(State(agent): App, Query(query): Query<AgentQuery>) -> Response {
+    match agent_for(&agent, query.agent.as_deref()) {
+        Ok(owner) => Json(json!({"secrets": agent.secret_infos(&owner)})).into_response(),
+        Err(response) => response,
+    }
 }
 
 #[derive(Deserialize)]
@@ -1269,10 +1509,20 @@ async fn save_secret(
     State(agent): App,
     Path(name): Path<String>,
     headers: HeaderMap,
+    Query(query): Query<AgentQuery>,
     Json(body): Json<NewSecret>,
 ) -> Response {
     let by = caller(&headers);
-    let info = match agent.save_secret(&name, &body.value, body.label.as_deref(), by.clone()) {
+    // A key a task's card asked for is that task's agent's, whatever the
+    // query says.
+    let owner = match body.approval.as_deref().and_then(|id| agent.card_agent(id)) {
+        Some(owner) => owner,
+        None => match agent_for(&agent, query.agent.as_deref()) {
+            Ok(owner) => owner,
+            Err(response) => return response,
+        },
+    };
+    let info = match agent.save_secret(&owner, &name, &body.value, body.label.as_deref(), by.clone()) {
         Ok(info) => info,
         Err(SecretError::Invalid(problem)) => return error(StatusCode::BAD_REQUEST, &problem),
         Err(SecretError::Failed(err)) => {
@@ -1292,8 +1542,17 @@ async fn save_secret(
     Json(json!({"secret": info, "resumed": resumed, "busy": busy})).into_response()
 }
 
-async fn delete_secret(State(agent): App, Path(name): Path<String>, headers: HeaderMap) -> Response {
-    match agent.delete_secret(&name, caller(&headers)) {
+async fn delete_secret(
+    State(agent): App,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<AgentQuery>,
+) -> Response {
+    let owner = match agent_for(&agent, query.agent.as_deref()) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    match agent.delete_secret(&owner, &name, caller(&headers)) {
         Ok(true) => Json(json!({"ok": true})).into_response(),
         Ok(false) => error(StatusCode::NOT_FOUND, "no such key"),
         Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
@@ -1444,6 +1703,8 @@ async fn set_auto_approve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::store::MAIN;
 
     #[tokio::test]
     async fn auto_approve_needs_current_confirmation_and_ignores_whole_legacy_settings() {
@@ -1634,7 +1895,7 @@ mod tests {
                 Ok(conn.query_row("SELECT id FROM memory WHERE text = 'filler 0'", [], |r| r.get(0))?)
             })
             .unwrap();
-        memory::forget(&agent.store, memory::Actor::User { login: None }, filler).unwrap();
+        memory::forget(&agent.store, MAIN, memory::Actor::User { login: None }, filler).unwrap();
         assert_eq!(restore(expired).await.status(), StatusCode::OK);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1729,6 +1990,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_apps_reach_an_agents_conversations_schedules_and_keys_by_its_id() {
+        let (agent, dir) = crate::agent::test_agent();
+        let id = "0a1b2c3d4e5f";
+        agent
+            .store
+            .create_agent(id, "Research", "teal", "", 1, "h1", 1)
+            .unwrap();
+        let query = |agent: Option<&str>| {
+            Query(AgentQuery {
+                agent: agent.map(String::from),
+            })
+        };
+
+        // Its conversations: its home one only; the main agent's: main.
+        let sessions = |of: Option<&str>| {
+            let agent = agent.clone();
+            let of = of.map(String::from);
+            async move {
+                list_sessions(
+                    State(agent),
+                    Query(ArchivedQuery {
+                        archived: None,
+                        agent: of,
+                    }),
+                )
+                .await
+            }
+        };
+        let theirs = body(sessions(Some(id)).await).await;
+        assert_eq!(theirs["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(theirs["sessions"][0]["id"], "h1");
+        assert_eq!(theirs["sessions"][0]["agent"], id);
+        let mine = body(sessions(None).await).await;
+        assert!(
+            mine["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["agent"] == MAIN)
+        );
+        assert_eq!(sessions(Some("nobody")).await.status(), StatusCode::NOT_FOUND);
+
+        // A key saved for it is its, not the main agent's.
+        let saved = save_secret(
+            State(agent.clone()),
+            Path("GITHUB_TOKEN".into()),
+            HeaderMap::new(),
+            query(Some(id)),
+            Json(serde_json::from_value(json!({"value": "ghp_research_0123456789"})).unwrap()),
+        )
+        .await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        let theirs = body(list_secrets(State(agent.clone()), query(Some(id))).await).await;
+        assert_eq!(theirs["secrets"][0]["name"], "GITHUB_TOKEN");
+        let mine = body(list_secrets(State(agent.clone()), query(None)).await).await;
+        assert_eq!(mine["secrets"], json!([]));
+        assert_eq!(
+            delete_secret(
+                State(agent.clone()),
+                Path("GITHUB_TOKEN".into()),
+                HeaderMap::new(),
+                query(None)
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND,
+            "the main agent has none of that name"
+        );
+
+        // Schedules: its own list, empty; an unknown agent's: 404.
+        assert_eq!(
+            body(schedules(State(agent.clone()), query(Some(id))).await).await["schedules"],
+            json!([])
+        );
+        assert_eq!(
+            schedules(State(agent.clone()), query(Some("nobody")))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // The list of agents, and deleting with the wrong name typed.
+        let listed = body(list_agents(State(agent.clone())).await).await;
+        assert_eq!(listed["agents"][0]["id"], MAIN);
+        assert_eq!(listed["agents"][1]["id"], id);
+        assert_eq!(
+            get_agent(State(agent.clone()), Path("nobody".into()))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let wrong = delete_agent(
+            State(agent.clone()),
+            Path(id.into()),
+            HeaderMap::new(),
+            Some(Json(DeleteAgent {
+                confirm: "Books".into(),
+            })),
+        )
+        .await;
+        assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            delete_agent(State(agent.clone()), Path(MAIN.into()), HeaderMap::new(), None)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            body(pending_cards(State(agent.clone())).await).await,
+            json!({"cards": []})
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn conversations_usage_and_the_budget_through_the_api() {
         let (agent, dir) = crate::agent::test_agent();
         let made = create_session(State(agent.clone()), None).await;
@@ -1750,8 +2126,17 @@ mod tests {
         };
         let renamed = update_session(State(agent.clone()), Path(id.clone()), Json(change)).await;
         assert_eq!(body(renamed).await["title"], "Lisbon");
-        let listed =
-            body(list_sessions(State(agent.clone()), Query(ArchivedQuery { archived: None })).await).await;
+        let listed = body(
+            list_sessions(
+                State(agent.clone()),
+                Query(ArchivedQuery {
+                    archived: None,
+                    agent: None,
+                }),
+            )
+            .await,
+        )
+        .await;
         assert_eq!(listed["running_limit"], 3);
         assert_eq!(listed["sessions"].as_array().unwrap().len(), 2);
         assert_eq!(

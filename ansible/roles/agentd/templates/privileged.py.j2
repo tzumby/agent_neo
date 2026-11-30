@@ -1,5 +1,6 @@
 #!/usr/bin/python3 -I
-"""Fixed privileged operations used by agentd. The model's code runs as worker."""
+"""Fixed privileged operations used by agentd. The model's code runs as worker,
+or, for an agent the user made (docs/project-agents.md), as its slot's user."""
 
 from contextlib import contextmanager
 import fcntl
@@ -24,6 +25,21 @@ WORKER = {{ agentd_shell_user | to_json }}
 WORKER_HOME = {{ agentd_shell_home | to_json }}
 WORKDIR = {{ agentd_workdir | to_json }}
 DESKTOP_USER = {{ agentd_desktop_user | to_json }}
+# The agents' slots this desktop has (agentd_agent_slots): each a Chrome of
+# its own (neo-chrome@N, as the desktop user) and a shell user of its own,
+# whose home is /home/<user> and whose commands run in its work/. Requests
+# name a slot by number only: users and paths come from here.
+SLOTS = {
+{% for slot in range(1, (agentd_agent_slots | int) + 1) %}
+    {{ slot }}: {{ (agentd_slot_user_prefix ~ slot) | to_json }},
+{% endfor %}
+}
+SLOT_NUMBER = re.compile(r"[1-9]")
+CHROME_PROFILES = {{ (agentd_desktop_home ~ '/chrome-profiles') | to_json }}
+CHROME_UNIT = "neo-chrome@{}.service"
+# Where a slot command sees worker's Nix profile (its tools), read-only: an
+# empty folder Ansible makes, mounted over in the command's unit only.
+WORKER_TOOLS = "/opt/neo-worker-tools"
 PROXY = "http://127.0.0.1:{{ agentd_egress_proxy_port }}"
 NO_PROXY = "localhost,127.0.0.1,::1"
 ALLOWED_HOSTS = Path({{ agentd_egress_user_hosts | to_json }})
@@ -119,10 +135,16 @@ def loaded(unit):
     return result.stdout.split()[:2] == [f"{unit}.service", "loaded"]
 
 
+RUN_FIELDS = {"unit", "command", "seconds", "route", "keys"}
+
+
 def validate_run(request):
-    if not isinstance(request, dict) or set(request) != {"unit", "command", "seconds", "route", "keys"}:
+    if not isinstance(request, dict) or set(request) not in (RUN_FIELDS, RUN_FIELDS | {"slot"}):
         raise ValueError("invalid worker request")
     check_unit(request["unit"])
+    slot = request.get("slot", 0)
+    if type(slot) is not int or (slot != 0 and slot not in SLOTS):
+        raise ValueError("invalid slot")
     command = request["command"]
     if not isinstance(command, str) or not command.strip() or "\0" in command or len(command.encode()) > 65_536:
         raise ValueError("invalid command")
@@ -140,19 +162,40 @@ def validate_run(request):
             raise ValueError("invalid credential")
 
 
+def shell_user(slot):
+    """The user, home and work folder a command runs with: worker's for slot
+    0, else the slot's, from the table above."""
+    if slot == 0:
+        return WORKER, WORKER_HOME, WORKDIR
+    user = SLOTS[slot]
+    home = f"/home/{user}"
+    return user, home, f"{home}/work"
+
+
 def runner_args(request, credential_dir):
     seconds = request["seconds"]
     route = request["route"]
     keys = request["keys"]
+    slot = request.get("slot", 0)
+    user, home, workdir = shell_user(slot)
     sensitive = bool(keys) or route == "direct"
     args = [
         "/usr/bin/systemd-run", "--quiet", "--pipe", "--wait", "--collect",
         "--service-type=exec", "--expand-environment=no", "--description=Agent Neo worker command",
-        f'--unit={request["unit"]}.service', f"--uid={WORKER}", f"--property=RuntimeMaxSec={seconds}s",
+        f'--unit={request["unit"]}.service', f"--uid={user}", f"--property=RuntimeMaxSec={seconds}s",
     ]
     args.extend(f"--property={prop}" for prop in SAFE_WORKER_PROPERTIES)
-    args.append(f"--setenv=HOME={'/tmp' if sensitive else WORKER_HOME}")
-    path = TRUSTED_PATH if sensitive else f"{WORKER_HOME}/.nix-profile/bin:{WORKER_HOME}/.npm-global/bin:{TRUSTED_PATH}"
+    args.append(f"--setenv=HOME={'/tmp' if sensitive else home}")
+    if sensitive:
+        path = TRUSTED_PATH
+    elif slot == 0:
+        path = f"{WORKER_HOME}/.nix-profile/bin:{WORKER_HOME}/.npm-global/bin:{TRUSTED_PATH}"
+    else:
+        # worker's Nix tools, read-only (its home is closed to this user), then
+        # what this user installed itself with uv and npm.
+        args.append(f"--property=BindReadOnlyPaths=-{WORKER_HOME}/.nix-profile:{WORKER_TOOLS}")
+        args.append(f"--setenv=NPM_CONFIG_PREFIX={home}/.npm-global")
+        path = f"{WORKER_TOOLS}/bin:{home}/.local/bin:{home}/.npm-global/bin:{TRUSTED_PATH}"
     args.append(f"--setenv=PATH={path}")
     if route == "direct":
         args.append("--slice=neodirect.slice")
@@ -161,7 +204,7 @@ def runner_args(request, credential_dir):
         # Local addresses skip Squid, so the firewall refuses them outright
         # instead of Squid answering 403 as if the site weren't listed.
         args.extend(f"--setenv={name}={NO_PROXY}" for name in ("NO_PROXY", "no_proxy"))
-    script = [f"cd -- {shlex.quote(WORKDIR)} || exit"]
+    script = [f"cd -- {shlex.quote(workdir)} || exit"]
     for name, value in keys.items():
         path = credential_dir / name
         path.write_text(value, encoding="utf-8")
@@ -172,12 +215,17 @@ def runner_args(request, credential_dir):
     return [*args, "--", "/usr/bin/bash", "--noprofile", "--norc", "-c", "\n".join(script)]
 
 
+def check_shell_user(name):
+    user = pwd.getpwnam(name)
+    if user.pw_uid == 0 or name in {"root", "agentd", DESKTOP_USER, "proxy"}:
+        raise ValueError("the worker must be a dedicated unprivileged user")
+    return user
+
+
 def run_worker():
     request = json.loads(read_input(1_048_576))
     validate_run(request)
-    worker = pwd.getpwnam(WORKER)
-    if worker.pw_uid == 0 or WORKER in {"root", "agentd", DESKTOP_USER, "proxy"}:
-        raise ValueError("the worker must be a dedicated unprivileged user")
+    check_shell_user(shell_user(request.get("slot", 0))[0])
     if not active(GUARD) or subprocess.run(
         ["/usr/sbin/nft", "list", "chain", "inet", "neo_agent_guard", "output"],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=10,
@@ -203,6 +251,59 @@ def run_worker():
                 systemctl("stop", f"{unit}.service")
                 raise
         return runner.wait()
+
+
+def read_slot():
+    text = read_input(2).strip()
+    if not SLOT_NUMBER.fullmatch(text) or int(text) not in SLOTS:
+        raise ValueError("invalid slot")
+    slot = int(text)
+    check_shell_user(SLOTS[slot])
+    return slot
+
+
+def as_root(*command, check=True):
+    """A fixed command in a unit of its own: agentd's sandbox (ProtectHome),
+    which this helper runs in, hides the home directories."""
+    result = subprocess.run(
+        [SYSTEMD_RUN, "--quiet", "--wait", "--collect", "--service-type=exec", "--property=NoNewPrivileges=yes",
+         *command],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
+    )
+    if check and result.returncode:
+        raise ValueError(f"{command[0]} failed")
+    return result.returncode
+
+
+def slot_folders(slot):
+    user, home, workdir = shell_user(slot)
+    as_root("/usr/bin/install", "-d", "-m", "0750", "-o", user, "-g", user, home)
+    as_root("/usr/bin/install", "-d", "-m", "0700", "-o", user, "-g", user, workdir)
+
+
+def slot_up(slot):
+    """A new agent's slot: its user's folders, its Chrome started (and at
+    every boot after)."""
+    slot_folders(slot)
+    return systemctl("enable", "--now", CHROME_UNIT.format(slot)).returncode
+
+
+def slot_down(slot):
+    return systemctl("disable", "--now", CHROME_UNIT.format(slot)).returncode
+
+
+def slot_wipe(slot):
+    """A deleted agent's slot: its Chrome stopped and its profile (sign-ins,
+    cookies, history) removed; whatever runs as its user stopped, and its
+    home emptied, for the next agent."""
+    if slot_down(slot):
+        return 1
+    user, home, _ = shell_user(slot)
+    # pkill exits 1 when nothing ran as the user.
+    as_root("/usr/bin/pkill", "-KILL", "-u", user, check=False)
+    as_root("/usr/bin/rm", "-rf", "--one-file-system", "--", f"{CHROME_PROFILES}/{slot}", home)
+    slot_folders(slot)
+    return 0
 
 
 def stop_worker(unit):
@@ -376,6 +477,12 @@ def main():
             return apply_proxy()
         case "install-snap":
             return install_snap()
+        case "slot-up":
+            return slot_up(read_slot())
+        case "slot-down":
+            return slot_down(read_slot())
+        case "slot-wipe":
+            return slot_wipe(read_slot())
         case _:
             return 1
 

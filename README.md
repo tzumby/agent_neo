@@ -794,6 +794,9 @@ secrets from your Keychain (`security delete-generic-password -a neo-agent -s
 - [docs/architecture.md](docs/architecture.md) covers how it all fits
   together in detail; [docs/memory-v2.md](docs/memory-v2.md) covers the
   agent's memory.
+- [docs/project-agents.md](docs/project-agents.md) is the plan for agents (2026-11-29, not
+  built yet): an agent for each project, with its own Chrome, memory and
+  Linux user, overseen by the main agent.
 - Ansible `become` uses classic sudo (`sudo.ws`). Ubuntu 26.04's default
   `sudo-rs` swallows the SSM connection plugin's end-of-command marker, so
   every privileged task would hang until timeout.

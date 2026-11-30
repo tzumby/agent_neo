@@ -54,6 +54,57 @@
     group: "{{ agentd_shell_user }}"
     mode: "0700"
 
+# Agents the user makes (docs/project-agents.md): a shell user per slot, like
+# worker, with a private home and a work folder. A new agent's slot gets its
+# folders again from the helper (slot-up), and a deleted one's are emptied
+# (slot-wipe).
+- name: Create the agents' shell users (no sudo, no access to the desktop session)
+  ansible.builtin.user:
+    name: "{{ item }}"
+    home: /home/{{ item }}
+    shell: /bin/bash
+    create_home: true
+  loop: "{{ agentd_slot_users }}"
+
+- name: Keep the agents' shell users' homes private
+  ansible.builtin.file:
+    path: /home/{{ item }}
+    state: directory
+    owner: "{{ item }}"
+    group: "{{ item }}"
+    mode: "0750"
+  loop: "{{ agentd_slot_users }}"
+  # A dry run hasn't created the users yet.
+  ignore_errors: "{{ ansible_check_mode }}"
+
+- name: Create the agents' shell users' workspaces
+  ansible.builtin.file:
+    path: /home/{{ item }}/work
+    state: directory
+    owner: "{{ item }}"
+    group: "{{ item }}"
+    mode: "0700"
+  loop: "{{ agentd_slot_users }}"
+  ignore_errors: "{{ ansible_check_mode }}"
+
+# Fewer slots than before: the desktop play refused if an agent used one.
+- name: Remove the shell users of slots this desktop no longer has
+  ansible.builtin.user:
+    name: "{{ agentd_slot_user_prefix }}{{ item }}"
+    state: absent
+    remove: true
+  loop: "{{ range((agentd_agent_slots | int) + 1, 10) | list }}"
+
+# Where an agent's command sees worker's Nix tools, read-only: the helper
+# mounts worker's profile here in that command's unit only.
+- name: Create the mount point for worker's tools
+  ansible.builtin.file:
+    path: /opt/neo-worker-tools
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
 # publicsuffix: the Public Suffix List, by which a site grant covers the
 # rest of its domain (agentd 0.21.1, site.rs) and no one else's.
 - name: Install the firewall, proxy, trusted credential client, and public suffix list
@@ -109,6 +160,8 @@
   vars:
     # In check mode the shell user isn't created yet: show a placeholder.
     agentd_shell_uid: "{{ ansible_facts.getent_passwd.get(agentd_shell_user, ['', 'NEW-USER'])[1] }}"
+    # Each agent slot's user (docs/project-agents.md), created above.
+    agentd_slot_uids: "{{ ansible_facts.getent_passwd | dict2items | selectattr('key', 'in', agentd_slot_users) | map(attribute='value.1') | map('int') | sort | list }}"
     agentd_proxy_uid: "{{ ansible_facts.getent_passwd.get('proxy', ['', 'NEW-USER'])[1] }}"
   notify: Reload the firewall rules
 
@@ -298,6 +351,9 @@
     owner: root
     group: root
     mode: "0755"
+  vars:
+    # Where the agents' Chrome profiles are (the desktop play made it).
+    agentd_desktop_home: "{{ ansible_facts.getent_passwd.get(agentd_desktop_user, ['', '', '', '', '/home/' ~ agentd_desktop_user])[4] }}"
 
 - name: Allow agentd to use the limited administrative helper
   ansible.builtin.template:

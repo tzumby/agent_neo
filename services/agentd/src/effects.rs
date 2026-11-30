@@ -124,7 +124,7 @@ fn settle(store: &Store, effect: &Effect, outcome: Outcome) {
 async fn handle(agent: &Agent, effect: &Effect) -> Outcome {
     match effect.kind.as_str() {
         "purge" => purge(&agent.store),
-        "consolidate" => crate::consolidate::run(agent).await,
+        "consolidate" => crate::consolidate::run(agent, &effect.key).await,
         "web_push" => crate::notify::deliver(agent, effect).await,
         "apns" => crate::notify::deliver_apns(agent, effect).await,
         // A notification queued by an agentd that still had the push relay: nowhere to send it.

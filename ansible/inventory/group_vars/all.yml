@@ -24,3 +24,8 @@ ansible_aws_ssm_timeout: 1200
 # hangs until timeout. Classic sudo is still installed as sudo.ws.
 ansible_become_exe: sudo.ws
 # ansible_aws_ssm_bucket_name is passed by the Makefile from `terraform output ssm_transfer_bucket`.
+
+# Agents the user makes in the app (docs/project-agents.md): how many this
+# desktop has room for, each a Chrome and a shell user of its own (about
+# 1 GB of RAM each when in use). 0: the app offers none.
+agentd_agent_slots: 0

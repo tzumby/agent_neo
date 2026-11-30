@@ -166,3 +166,79 @@ test("a desktop from before agents: everything is the main agent's", async () =>
   assert.equal(store.agent, MAIN);
   assert.deepEqual(api.calls.filter((c) => c[0] === "sessions"), [["sessions", MAIN]]);
 });
+
+test("the main agent's jobs in the chat: its card, the job's row, and its message in the job", async () => {
+  const { Timeline, coveredWords } = await import("../public/assets/js/timeline.js");
+  const t = new Timeline();
+  t.apply({ seq: 1, kind: "approval.requested", data: {
+    id: "c1", task: "t1", kind: "agent", to: "a1", to_name: "Research", message: "Check the prices", job: null,
+    pass: { sites: ["acme.example"], commands: false }, tainted: true, editable: true,
+    for_task: "messages to Research, passing along clicks, typing and keys on acme.example",
+  } });
+  const card = t.visible()[0];
+  assert.equal(card.kind, "agent");
+  assert.deepEqual(card.agentMsg, { to: "a1", name: "Research", message: "Check the prices", job: null, pass: { sites: ["acme.example"], commands: false } });
+  assert.ok(card.tainted && card.editable && card.forTask.startsWith("messages to Research"));
+  t.apply({ seq: 2, kind: "agent.job", data: { task: "t1", to: "a1", to_name: "Research", job: "j1", message: "Check the prices", queued: false } });
+  const job = t.visible().find((i) => i.type === "job");
+  assert.deepEqual([job.name, job.job, job.queued], ["Research", "j1", false]);
+  // In the job's own conversation: the main agent's words, not the person's.
+  const jobChat = new Timeline();
+  jobChat.apply({ seq: 3, kind: "message", data: { role: "user", text: "Check the prices", task: "t2", from: "main" } });
+  assert.equal(jobChat.visible()[0].fromMain, true);
+  // A message the plan covered: a line, with the message to unfold.
+  t.apply({ seq: 4, kind: "approval.plan", data: { task: "t1", card: { kind: "agent", to: "a1", to_name: "Research", message: "And the plans", summary: "Message Research" } } });
+  const covered = t.visible().find((i) => i.type === "covered");
+  assert.deepEqual(coveredWords(covered), { where: "", what: "Message Research", code: false, more: true });
+});
+
+test("a plan step for an agent: its needs are that agent's, and the summary says so", async () => {
+  const { planCovers, planPhrases } = await import("../public/assets/js/timeline.js");
+  const steps = [
+    { step: "Read the log", status: "pending", site: "logs.example" },
+    { step: "Have Research file it", status: "pending", agent: "Research", agent_id: "a1", site: "acme.example", shell: true },
+  ];
+  const covers = { sites: ["logs.example"], agents: { a1: { name: "Research", sites: ["acme.example"], shell: true } } };
+  const covered = planCovers(covers, steps);
+  assert.deepEqual(covered.sites, ["logs.example"], "Research's site isn't the main agent's");
+  assert.equal(covered.shell, false);
+  assert.deepEqual(covered.agents, [{ name: "Research", sites: ["acme.example"], shell: true }]);
+  const phrases = planPhrases(covered);
+  const research = phrases.find((phrase) => phrase.lead === "messaging Research");
+  assert.deepEqual(research.also, ["click, type and press keys on acme.example", "run commands that would ask"]);
+  // Its step taken off: nothing for Research.
+  assert.equal(planCovers(covers, steps.slice(0, 1)).agents, undefined);
+});
+
+test("waiting on a job: still working, waiting for that agent, until it's answered or given up", async () => {
+  const { Timeline, jobState } = await import("../public/assets/js/timeline.js");
+  const t = new Timeline();
+  t.apply({ seq: 1, kind: "task.started", ts: 100, data: { task: "t1" } });
+  t.apply({ seq: 2, kind: "agent.job", data: { task: "t1", to: "a1", to_name: "Research", job: "j1", message: "Find the price", queued: true, wait: true } });
+  t.apply({ seq: 3, kind: "task.paused", data: { task: "t1", wait: "w1", to: "a1", to_name: "Research", job: "j1" } });
+  assert.equal(t.busy, true, "Stop stays on hand");
+  assert.deepEqual(t.waitingFor, { name: "Research", job: "j1" });
+  const job = t.visible().find((i) => i.type === "job");
+  assert.equal(job.wait, true);
+  assert.equal(jobState(job), " (waiting its turn)");
+  t.apply({ seq: 4, kind: "agent.waited", data: { task: "t1", id: "w1", job: "j1", status: "done" } });
+  t.apply({ seq: 5, kind: "task.resumed", data: { task: "t1" } });
+  assert.equal(t.waitingFor, null);
+  assert.equal(t.busy, true);
+  assert.equal(jobState(t.visible().find((i) => i.type === "job")), "", "answered");
+  // A card, by contrast, frees the chat.
+  t.apply({ seq: 6, kind: "task.paused", data: { task: "t1", approval: "c1" } });
+  assert.equal(t.busy, false);
+  assert.equal(t.waitingFor, null);
+
+  // Stop gives the wait up: the row says so.
+  const u = new Timeline();
+  u.apply({ seq: 1, kind: "task.started", data: { task: "t2" } });
+  u.apply({ seq: 2, kind: "agent.job", data: { task: "t2", to: "a1", to_name: "Research", job: "j2", message: "Send it", queued: false, wait: true } });
+  u.apply({ seq: 3, kind: "task.paused", data: { task: "t2", wait: "w2", to_name: "Research", job: "j2" } });
+  u.apply({ seq: 4, kind: "agent.waited", data: { task: "t2", id: "w2", job: "j2", status: "given_up" } });
+  u.apply({ seq: 5, kind: "task.finished", data: { task: "t2", status: "cancelled" } });
+  assert.equal(u.busy, false);
+  assert.equal(u.waitingFor, null);
+  assert.equal(jobState(u.visible().find((i) => i.type === "job")), " (stopped waiting)");
+});

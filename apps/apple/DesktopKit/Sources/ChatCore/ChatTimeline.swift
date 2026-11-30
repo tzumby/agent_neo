@@ -18,6 +18,9 @@ public struct ChatTimeline: Sendable, Equatable {
         "message", "image", "task.started", "task.paused", "task.resumed", "task.stopping", "task.finished",
         "approval.requested", "approval.resolved", "approval.plan", "action_needed", "action.resolved",
         "secret.saved", "plan", "message.queued", "message.unqueued",
+        // A job the main agent gave one of the user's agents (docs/project-agents.md),
+        // and the end of one it waited on.
+        "agent.job", "agent.waited",
     ]
 
     public private(set) var items: [ChatItem] = []
@@ -32,6 +35,9 @@ public struct ChatTimeline: Sendable, Equatable {
     public private(set) var busy = false
     /// The user pressed Stop and the task hasn't ended yet.
     public private(set) var stopping = false
+    /// The agent the task waits on (tell_agent's `wait`): still busy, and
+    /// Stop gives the wait up.
+    public private(set) var waitingFor: WaitingFor?
 
     private var approvalIndex: [String: Int] = [:]
     private var actionIndex: [String: Int] = [:]
@@ -162,7 +168,9 @@ public struct ChatTimeline: Sendable, Equatable {
                     items.append(
                         .report(Report(id: event.seq, task: task, schedule: schedule, instructions: text, ts: event.ts)))
                 } else {
-                    items.append(.user(Message(id: event.seq, text: text, task: task)))
+                    // A job's message is the main agent's, not the user's.
+                    items.append(
+                        .user(Message(id: event.seq, text: text, task: task, fromMain: data["from"]?.string == "main")))
                 }
             } else {
                 // A scheduled run that found nothing: one quiet line, when it
@@ -181,12 +189,23 @@ public struct ChatTimeline: Sendable, Equatable {
         case "task.started":
             busy = true
             stopping = false
+            waitingFor = nil
             running = Running(task: data["task"]?.string, since: Self.agentDate(event.ts))
-        case "task.paused":  // parked on a card: the desktop is free meanwhile
-            busy = false
+        case "task.paused":
             stopping = false
+            if data["wait"]?.string != nil {
+                // Waiting for one of the user's agents to finish a job: still
+                // working, as far as the chat goes.
+                busy = true
+                waitingFor = WaitingFor(
+                    name: data["to_name"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? "an agent",
+                    job: data["job"]?.string ?? "")
+            } else {
+                busy = false  // parked on a card: the desktop is free meanwhile
+            }
         case "task.resumed":
             busy = true
+            waitingFor = nil
             // Its start is on an older page: count from here.
             let task = data["task"]?.string
             if running == nil || running?.task != task { running = Running(task: task, since: Self.agentDate(event.ts)) }
@@ -196,6 +215,7 @@ public struct ChatTimeline: Sendable, Equatable {
             busy = false
             stopping = false
             running = nil
+            waitingFor = nil
             if let task = data["task"]?.string { update(plan: task) { $0.finished = true } }
         case "plan":
             // Each one is the whole plan: the latest wins.
@@ -250,6 +270,8 @@ public struct ChatTimeline: Sendable, Equatable {
                 approval.plan = PlanApproval(
                     steps: data["steps"]?.array?.compactMap { PlanStep($0) } ?? [], covers: covers,
                     notes: data["notes"]?.bool ?? false)
+            } else if data["kind"]?.string == "agent" {
+                approval.agentMessage = AgentMessage(data)
             } else if data["kind"]?.string == "install" {
                 // Its summary is the store's description, kept with the store's facts.
                 approval.summary = nil
@@ -273,6 +295,19 @@ public struct ChatTimeline: Sendable, Equatable {
             // An action that went ahead without its card: the plan the user
             // approved covers it. What that card would have shown, in a line.
             items.append(.covered(CoveredAction(seq: event.seq, data)))
+        case "agent.job":
+            // The main agent gave one of the user's agents a job: a row that opens it.
+            items.append(.job(AgentJob(seq: event.seq, data)))
+        case "agent.waited":
+            // The job the task waited on ended (or the user stopped waiting).
+            let (task, job) = (data["task"]?.string, data["job"]?.string ?? "")
+            if let index = items.lastIndex(where: {
+                if case .job(let item) = $0 { return item.job == job && item.task == task }
+                return false
+            }), case .job(var item) = items[index] {
+                item.ended = data["status"]?.string ?? "done"
+                items[index] = .job(item)
+            }
         case "action_needed":
             let id = data["id"]?.string ?? ""
             actionIndex[id] = items.count
@@ -355,6 +390,8 @@ public enum ChatItem: Sendable, Equatable, Identifiable {
     case plan(Plan)
     /// An action that went ahead without its card, under an approved plan.
     case covered(CoveredAction)
+    /// A job the main agent gave one of the user's agents.
+    case job(AgentJob)
 
     public var id: String {
         switch self {
@@ -366,6 +403,7 @@ public enum ChatItem: Sendable, Equatable, Identifiable {
         case .image(let p): "image-\(p.id)"
         case .plan(let p): "plan-\(p.task)"
         case .covered(let c): "covered-\(c.seq)"
+        case .job(let j): "job-\(j.seq)"
         }
     }
 
@@ -379,6 +417,7 @@ public enum ChatItem: Sendable, Equatable, Identifiable {
         case .image(let p): p.id
         case .plan(let p): p.seq
         case .covered(let c): c.seq
+        case .job(let j): j.seq
         }
     }
 }
@@ -390,6 +429,8 @@ public struct Message: Sendable, Equatable {
     public var task: String? = nil
     /// A scheduled run's answer when it found nothing new: one quiet line.
     public var quiet = false
+    /// A job's message: the main agent's words, not the user's.
+    public var fromMain = false
 
     /// "Nothing new since 8:00." rather than a report: a single short line.
     static func isOneLine(_ text: String) -> Bool {
@@ -477,6 +518,8 @@ public struct Approval: Sendable, Equatable {
     /// "Allow for this task": what approving with it would also let through
     /// until the task ends, in words; nil on a card no grant covers.
     public var forTask: String?
+    /// The main agent messaging one of the user's agents (an `agent` card).
+    public var agentMessage: AgentMessage?
 }
 
 /// "Looks stuck": a check on the running task (agentd's supervisor) found it
@@ -539,6 +582,10 @@ public struct PlanStep: Sendable, Equatable {
     public var keys: [String] = []
     public var commands: [String] = []
     public var install: String?
+    /// One of the user's agents this step gives a job: its site and commands
+    /// are then that agent's (docs/project-agents.md §7.2).
+    public var agent: String?
+    public var agentID: String?
 
     public init(
         step: String, status: Status, site: String? = nil, app: String? = nil, shell: Bool = false,
@@ -565,6 +612,8 @@ public struct PlanStep: Sendable, Equatable {
             keys: json["keys"]?.array?.compactMap(\.string).filter { !$0.isEmpty && seen.insert($0).inserted } ?? [],
             commands: json["commands"]?.array?.compactMap(\.string).filter { !$0.isEmpty } ?? [],
             install: named("install"))
+        agent = named("agent")
+        agentID = named("agent_id")
     }
 
     /// Its needs in order, one per chip: one per key and per command.
@@ -579,6 +628,8 @@ public struct PlanStep: Sendable, Equatable {
     /// The step without its `index`th need (a chip's ×).
     public func removing(need index: Int) -> PlanStep {
         var step = PlanStep(step: self.step, status: status)
+        step.agent = agent
+        step.agentID = agentID
         for (i, need) in needs.enumerated() where i != index {
             switch need.kind {
             case .site: step.site = need.value
@@ -596,7 +647,8 @@ public struct PlanStep: Sendable, Equatable {
     var edit: PlanEdit {
         PlanEdit(
             step: step, status: status.rawValue, site: site, app: app, shell: shell ? true : nil,
-            keys: keys.isEmpty ? nil : keys, commands: commands.isEmpty ? nil : commands, install: install)
+            keys: keys.isEmpty ? nil : keys, commands: commands.isEmpty ? nil : commands, install: install,
+            agent: agent, agentID: agentID)
     }
 }
 
@@ -638,6 +690,16 @@ public struct PlanCovers: Sendable, Equatable {
     /// How far a site reaches past its own host: the rest of its domain
     /// (the card's `domains`, agentd 0.21.1), by host.
     public var domains: [String: String] = [:]
+    /// Messages to the user's agents after outside content, and what may go
+    /// with them (docs/project-agents.md §7.2), by agent.
+    public var agents: [AgentPass] = []
+
+    public struct AgentPass: Sendable, Equatable {
+        public let id: String
+        public let name: String
+        public var sites: [String]
+        public var shell: Bool
+    }
 
     public init(
         sites: [String] = [], apps: [String] = [], shell: Bool = false, keys: [String] = [], commands: [String] = [],
@@ -661,11 +723,29 @@ public struct PlanCovers: Sendable, Equatable {
         self.init(
             sites: list("sites"), apps: list("apps"), shell: json?["shell"]?.bool == true, keys: list("keys"),
             commands: list("commands"), installs: list("installs"))
+        if case .object(let passes)? = json?["agents"] {
+            agents = passes.keys.sorted().map { id in
+                let pass = passes[id] ?? .null
+                return AgentPass(
+                    id: id, name: pass["name"]?.string ?? "an agent",
+                    sites: pass["sites"]?.array?.compactMap(\.string) ?? [], shell: pass["shell"]?.bool == true)
+            }
+        }
     }
 
     /// Only what some step still needs: the user may have taken needs off.
     public func needed(by steps: [PlanStep]) -> PlanCovers {
-        let needs = steps.flatMap(\.needs)
+        // A step for an agent: its needs are that agent's, not the main agent's.
+        let needs = steps.filter { $0.agent == nil }.flatMap(\.needs)
+        let theirs = steps.filter { $0.agent != nil && $0.agentID != nil }
+        let passes: [AgentPass] = agents.compactMap { pass in
+            let steps = theirs.filter { $0.agentID == pass.id }
+            guard !steps.isEmpty else { return nil }
+            let sites = Set(steps.compactMap(\.site))
+            return AgentPass(
+                id: pass.id, name: pass.name, sites: pass.sites.filter(sites.contains),
+                shell: pass.shell && steps.contains(where: \.shell))
+        }
         func left(_ kind: PlanNeed.Kind, _ list: [String]) -> [String] {
             let values = Set(needs.filter { $0.kind == kind }.map(\.value))
             return list.filter(values.contains)
@@ -673,7 +753,14 @@ public struct PlanCovers: Sendable, Equatable {
         return PlanCovers(
             sites: left(.site, sites), apps: left(.app, apps), shell: shell && needs.contains { $0.kind == .shell },
             keys: left(.key, keys), commands: left(.command, commands), installs: left(.install, installs),
-            domains: domains)
+            domains: domains
+        ).with(agents: passes)
+    }
+
+    func with(agents: [AgentPass]) -> PlanCovers {
+        var covers = self
+        covers.agents = agents
+        return covers
     }
 
     /// The plan card's summary, a phrase per kind of need. None: approving
@@ -689,6 +776,12 @@ public struct PlanCovers: Sendable, Equatable {
             Phrase(lead: "running ", items: commands, code: true),
             Phrase(lead: "installing ", items: installs),
         ].filter { !$0.items.isEmpty || $0.on }
+            + agents.map { pass in
+                Phrase(
+                    lead: "messaging \(pass.name)", items: [], on: true,
+                    also: pass.sites.map { "click, type and press keys on \($0)" }
+                        + (pass.shell ? ["run commands that would ask"] : []))
+            }
     }
 
     /// "running `a` and `b`": `lead`, then its items in a list.
@@ -699,6 +792,8 @@ public struct PlanCovers: Sendable, Equatable {
         public var code = false
         /// Said even with no items (commands that would ask).
         public var on = false
+        /// What goes with it: for a message to an agent, what it may do for that job.
+        public var also: [String] = []
 
         /// The phrase in pieces: the words, and each item (as code, or not).
         public var pieces: [Piece] {
@@ -707,6 +802,7 @@ public struct PlanCovers: Sendable, Equatable {
                     let gap = index == 0 ? nil : index == items.count - 1 ? " and " : ", "
                     return [gap.map { Piece(text: $0) }, Piece(text: item, code: code)].compactMap { $0 }
                 }
+                + (also.isEmpty ? [] : [Piece(text: " (letting it \(ListFormatter.localizedString(byJoining: also)) for that job)")])
         }
 
         public struct Piece: Sendable, Equatable {
@@ -971,6 +1067,69 @@ extension AppAction {
 /// An action that went ahead without its card: the plan the user approved
 /// covers it (`approval.plan`). What that card would have shown, as a quiet
 /// line in the chat.
+/// The main agent messaging one of the user's agents (docs/project-agents.md
+/// §7), on an `agent` card: to whom, the message, and what it passes along.
+public struct AgentMessage: Sendable, Equatable {
+    public let to: String
+    public let name: String
+    public let message: String
+    /// A follow-up in this job (its conversation); nil for a new one.
+    public let job: String?
+    public let sites: [String]
+    public let commands: Bool
+
+    init(_ data: JSONValue) {
+        to = data["to"]?.string ?? ""
+        name = data["to_name"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? "an agent"
+        message = data["message"]?.string ?? ""
+        job = data["job"]?.string.flatMap { $0.isEmpty ? nil : $0 }
+        sites = data["pass"]?["sites"]?.array?.compactMap(\.string).filter { !$0.isEmpty } ?? []
+        commands = data["pass"]?["commands"]?.bool ?? false
+    }
+}
+
+/// A job the main agent gave one of the user's agents: its conversation
+/// there, which the row opens.
+public struct AgentJob: Sendable, Equatable {
+    public let seq: Int
+    public let task: String?
+    public let to: String
+    public let name: String
+    public let job: String
+    public let message: String
+    /// It waits its turn behind other work.
+    public let queued: Bool
+    /// The task waits for its answer (tell_agent's `wait`).
+    public let wait: Bool
+    /// How the job it waited on ended (`given_up`: the user stopped
+    /// waiting), once it has.
+    public internal(set) var ended: String?
+
+    init(seq: Int, _ data: JSONValue) {
+        self.seq = seq
+        task = data["task"]?.string
+        to = data["to"]?.string ?? ""
+        name = data["to_name"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? "an agent"
+        job = data["job"]?.string ?? ""
+        message = data["message"]?.string ?? ""
+        queued = data["queued"]?.bool ?? false
+        wait = data["wait"]?.bool ?? false
+    }
+
+    /// Where it stands, after the agent's name, when there's something to say.
+    public var state: String {
+        if ended == "given_up" { return " (stopped waiting)" }
+        if ended != nil { return "" }
+        return queued ? " (waiting its turn)" : ""
+    }
+}
+
+/// The agent a task waits on, and the job.
+public struct WaitingFor: Sendable, Equatable {
+    public let name: String
+    public let job: String
+}
+
 public struct CoveredAction: Sendable, Equatable {
     public let seq: Int
     public let task: String?
@@ -987,6 +1146,10 @@ public struct CoveredAction: Sendable, Equatable {
     /// An install's snap name (what got installed) and its title.
     public var installName = ""
     public var installTitle = ""
+    /// An agent's standing allowance let it through, not a plan
+    /// (docs/project-agents.md §7.3): which agent's.
+    public var allowance = false
+    public var allowedFor = ""
 
     init(seq: Int, _ data: JSONValue) {
         self.seq = seq
@@ -997,6 +1160,8 @@ public struct CoveredAction: Sendable, Equatable {
         kind = card["kind"]?.string ?? ""
         summary = card["summary"]?.string.flatMap { $0.isEmpty ? nil : $0 }
         command = card["command"]?.string ?? ""
+        allowance = data["allowance"]?.bool == true
+        allowedFor = data["allowed_for"]?.string ?? ""
         switch kind {
         case "browser": browser = BrowserAction(card)
         case "app": app = AppAction(card)

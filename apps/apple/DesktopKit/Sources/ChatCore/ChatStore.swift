@@ -413,9 +413,11 @@ public final class ChatStore {
     }
 
     public func updateAgent(
-        _ id: String, name: String? = nil, color: String? = nil, purpose: String? = nil, client: AgentClient
+        _ id: String, name: String? = nil, color: String? = nil, purpose: String? = nil, allowedSites: [String]? = nil,
+        client: AgentClient
     ) async throws {
-        let updated = try await client.updateAgent(id, name: name, color: color, purpose: purpose)
+        let updated = try await client.updateAgent(
+            id, name: name, color: color, purpose: purpose, allowedSites: allowedSites)
         agents = agents.map { $0.id == id ? updated : $0 }
     }
 

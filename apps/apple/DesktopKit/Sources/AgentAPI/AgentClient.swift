@@ -314,10 +314,20 @@ public struct PlanEdit: Encodable, Sendable, Equatable {
     public var keys: [String]?
     public var commands: [String]?
     public var install: String?
+    /// A step for one of the user's agents (docs/project-agents.md): kept as
+    /// agentd sent it, so an edit keeps its site and commands that agent's.
+    public var agent: String?
+    public var agentID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case step, status, site, app, shell, keys, commands, install, agent
+        case agentID = "agent_id"
+    }
 
     public init(
         step: String, status: String? = nil, site: String? = nil, app: String? = nil, shell: Bool? = nil,
-        keys: [String]? = nil, commands: [String]? = nil, install: String? = nil
+        keys: [String]? = nil, commands: [String]? = nil, install: String? = nil, agent: String? = nil,
+        agentID: String? = nil
     ) {
         self.step = step
         self.status = status
@@ -327,6 +337,8 @@ public struct PlanEdit: Encodable, Sendable, Equatable {
         self.keys = keys
         self.commands = commands
         self.install = install
+        self.agent = agent
+        self.agentID = agentID
     }
 }
 

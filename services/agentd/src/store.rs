@@ -191,6 +191,9 @@ pub struct EventPage {
     pub last_seq: i64,
 }
 
+/// A conversation's latest task: (id, status, request, answer).
+pub type LatestTask = (String, String, String, Option<String>);
+
 #[derive(Clone, Debug, Serialize)]
 pub struct HistoryEntry {
     pub ts: String,
@@ -1715,11 +1718,76 @@ impl Store {
         checkpoint: &str,
         policy_version: &str,
     ) -> Result<()> {
+        self.park_as("approval", id, run, card, checkpoint, policy_version)
+    }
+
+    /// Parks a run on another agent's job (`tell_agent`'s `wait`,
+    /// docs/project-agents.md §6): no card for the user; it resumes when the
+    /// job's task ends (agent.rs `wake_waits`).
+    pub fn park_wait(
+        &self,
+        id: &str,
+        run: &str,
+        card: &Value,
+        checkpoint: &str,
+        policy_version: &str,
+    ) -> Result<()> {
+        self.park_as("wait", id, run, card, checkpoint, policy_version)
+    }
+
+    fn park_as(
+        &self,
+        kind: &str,
+        id: &str,
+        run: &str,
+        card: &Value,
+        checkpoint: &str,
+        policy_version: &str,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO pending (id, kind, run, card, checkpoint, policy_version)
-             VALUES (?1, 'approval', ?2, ?3, ?4, ?5)",
-            params![id, run, card.to_string(), checkpoint, policy_version],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, kind, run, card.to_string(), checkpoint, policy_version],
+        )?;
+        Ok(())
+    }
+
+    /// Every task waiting on another agent's job: (its wait, its
+    /// conversation), oldest first.
+    pub fn waits(&self) -> Result<Vec<(Pending, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.run, p.card, p.checkpoint, p.created, p.policy_version, COALESCE(r.session, 'main')
+             FROM pending p LEFT JOIN runs r ON r.id = p.run
+             WHERE p.kind = 'wait' ORDER BY p.created, p.rowid",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((pending_row(r)?, r.get(6)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The conversations whose task waits on another agent's job.
+    pub fn waited_sessions(&self) -> Result<HashSet<String>> {
+        Ok(self.waits()?.into_iter().map(|(_, session)| session).collect())
+    }
+
+    /// The wait a conversation's task is parked on, if any.
+    pub fn wait_in(&self, session: &str) -> Result<Option<Pending>> {
+        Ok(self
+            .waits()?
+            .into_iter()
+            .find(|(_, of)| of == session)
+            .map(|(wait, _)| wait))
+    }
+
+    /// A queued job message started as `task`: the wait on it follows that
+    /// task from now on.
+    pub fn set_wait_task(&self, queued: &str, task: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE pending SET card = json_set(card, '$.job_task', ?2)
+             WHERE kind = 'wait' AND json_valid(card) AND json_extract(card, '$.queued') = ?1",
+            params![queued, task],
         )?;
         Ok(())
     }
@@ -1745,9 +1813,10 @@ impl Store {
             .collect())
     }
 
-    /// Whether a conversation waits on a card.
+    /// Whether a conversation's task waits: on a card, or on another
+    /// agent's job. Either way it holds the conversation's queue.
     pub fn waiting_in(&self, session: &str) -> Result<bool> {
-        Ok(self.parked_in(session)?.is_some())
+        Ok(self.parked_in(session)?.is_some() || self.wait_in(session)?.is_some())
     }
 
     /// The latest card a conversation's parked task waits on.
@@ -1847,6 +1916,30 @@ impl Store {
         Ok(())
     }
 
+    /// How a task stands: (status, answer); None for an unknown one.
+    pub fn run_end(&self, id: &str) -> Result<Option<(String, Option<String>)>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row("SELECT status, answer FROM runs WHERE id = ?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?)
+    }
+
+    /// A conversation's latest task: (id, status, request, answer).
+    pub fn latest_task_in(&self, session: &str) -> Result<Option<LatestTask>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT id, status, request, answer FROM runs
+                 WHERE kind = 'task' AND session = ?1 AND status NOT IN ('queued', 'skipped')
+                 ORDER BY rowid DESC LIMIT 1",
+                [session],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?)
+    }
+
     /// The latest task (not a consolidation): (id, status, conversation).
     pub fn latest_task(&self) -> Result<Option<(String, String, String)>> {
         let conn = self.conn.lock().unwrap();
@@ -1866,13 +1959,15 @@ impl Store {
     }
 
     /// Every open card, newest first: (pending row, its kind, its
-    /// conversation), approvals and Action needed cards, every agent's.
+    /// conversation), approvals and Action needed cards, every agent's (a
+    /// wait on a job isn't a card).
     pub fn pending_list(&self) -> Result<Vec<(Pending, String, String)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT p.id, p.run, p.card, p.checkpoint, p.created, p.policy_version, p.kind,
                COALESCE(r.session, 'main')
              FROM pending p LEFT JOIN runs r ON r.id = p.run
+             WHERE p.kind IN ('approval', 'action')
              ORDER BY p.created DESC, p.rowid DESC",
         )?;
         let rows = stmt.query_map([], |r| Ok((pending_row(r)?, r.get(6)?, r.get(7)?)))?;

@@ -282,7 +282,9 @@ struct ChatView: View {
                     ChatRow(item: item).equatable()
                 }
                 if conversation.busy {
-                    WorkingIndicator(since: conversation.stopping ? nil : conversation.timeline.workingSince)
+                    WorkingIndicator(
+                        since: conversation.stopping ? nil : conversation.timeline.workingSince,
+                        waitingFor: conversation.stopping ? nil : conversation.waitingFor?.name)
                 }
                 let queue = conversation.queue
                 ForEach(Array(queue.enumerated()), id: \.element.id) { index, message in
@@ -944,10 +946,15 @@ private struct ArchivedBar: View {
 // MARK: - Working
 
 /// Three dots that pulse while the agent works, and how long it has been at
-/// it ("Working · 24 min", from a minute on): all the chat shows of it.
+/// it ("Working · 24 min", from a minute on): all the chat shows of it. While
+/// it waits on one of the user's agents: "Waiting for Research".
 private struct WorkingIndicator: View {
     /// When the running task started (nil while stopping, or unknown).
     let since: Date?
+    /// The agent it waits on (tell_agent's `wait`), by name.
+    var waitingFor: String?
+
+    private var doing: String { waitingFor.map { "Waiting for \($0)" } ?? "Working" }
 
     var body: some View {
         TimelineView(.animation) { context in
@@ -961,14 +968,16 @@ private struct WorkingIndicator: View {
                     }
                 }
                 if let working = ChatTimeline.working(since: since, now: context.date) {
-                    Text("Working · \(working)").font(.app(.footnote)).monospacedDigit()
+                    Text("\(doing) · \(working)").font(.app(.footnote)).monospacedDigit()
+                } else if waitingFor != nil {
+                    Text(doing).font(.app(.footnote))
                 }
             }
         }
         .foregroundStyle(.secondary)
         .padding(.vertical, 6)
         .accessibilityElement()
-        .accessibilityLabel(ChatTimeline.working(since: since).map { "Working for \($0)" } ?? "Working")
+        .accessibilityLabel(ChatTimeline.working(since: since).map { "\(doing) for \($0)" } ?? doing)
     }
 
     /// 0…1 and back, once every 1.2 s.

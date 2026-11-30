@@ -188,6 +188,8 @@ struct AgentSheet: View {
     @State private var color = ""
     @State private var purpose = ""
     @State private var browser: String?
+    @State private var sites: [String] = []
+    @State private var newSite = ""
     @State private var typed = ""
     @State private var busy = false
     @State private var problem: String?
@@ -221,6 +223,35 @@ struct AgentSheet: View {
             } footer: {
                 Text(
                     "\(agent.name) has a Chrome of its own, with its own sign-ins and cookies. Open it on the desktop to sign in to this project's accounts (a Gmail of its own, say). The main agent's Chrome and the other agents' never see them."
+                )
+                .sectionFooter()
+            }
+            Section {
+                ForEach(sites, id: \.self) { site in
+                    HStack {
+                        Text(site).font(.app(.body).monospaced())
+                        Spacer()
+                        Button("Remove", role: .destructive) { Task { await setSites(sites.filter { $0 != site }) } }
+                            .buttonStyle(.borderless)
+                            .disabled(busy)
+                    }
+                }
+                HStack {
+                    TextField("Another site, like mail.google.com", text: $newSite)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.URL)
+                        #endif
+                        .onSubmit { addSite() }
+                    Button("Allow", action: addSite)
+                        .disabled(newSite.trimmingCharacters(in: .whitespaces).isEmpty || busy)
+                }
+            } header: {
+                Text("May act without asking on")
+            } footer: {
+                Text(
+                    "On these sites, \(agent.name) clicks, types and presses keys without a card first, in its conversations and the main agent's jobs (not its scheduled tasks), also after it has read a page or an email. Each site covers the rest of its domain. Only its own Chrome, so only this project's accounts. Commands, keys and anything else still ask."
                 )
                 .sectionFooter()
             }
@@ -260,6 +291,7 @@ struct AgentSheet: View {
             name = agent.name
             color = agent.color ?? AgentColors.free(among: store.agents)
             purpose = agent.purpose
+            sites = agent.allowedSites
         }
         .task {
             browser = (try? await client.agentInfo(agent.id))?.browser ?? "down"
@@ -281,6 +313,30 @@ struct AgentSheet: View {
             dismiss()
         } catch {
             problem = words(error)
+        }
+    }
+
+    private func addSite() {
+        let site = newSite.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !site.isEmpty, !sites.contains(site) else { return }
+        Task {
+            if await setSites(sites + [site]) { newSite = "" }
+        }
+    }
+
+    /// Saves the allowance at once; agentd checks each site. Whether it took.
+    @discardableResult
+    private func setSites(_ next: [String]) async -> Bool {
+        busy = true
+        defer { busy = false }
+        do {
+            try await store.updateAgent(agent.id, allowedSites: next, client: client)
+            sites = store.agents.first { $0.id == agent.id }?.allowedSites ?? next
+            problem = nil
+            return true
+        } catch {
+            problem = words(error)
+            return false
         }
     }
 

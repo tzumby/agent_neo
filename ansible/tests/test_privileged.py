@@ -299,6 +299,46 @@ class AgentSlotTests(unittest.TestCase):
             self.run_operation("slot-wipe", slot=b"7")
 
 
+class ResetReadsTheSlotsTests(unittest.TestCase):
+    """scripts/agentd-reset.py finds the agents' slots in the helper as
+    rendered: their users, and where their Chrome profiles are."""
+
+    def reset_function(self, name, helper_path):
+        import ast
+
+        script = (ROLE.parents[2] / "scripts" / "agentd-reset.py").read_text()
+        remote = next(
+            node.value.value for node in ast.parse(script).body
+            if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "REMOTE"
+        )
+        function = next(node for node in ast.parse(remote).body if isinstance(node, ast.FunctionDef) and node.name == name)
+        namespace = {"HELPER": str(helper_path), "re": __import__("re")}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), "agentd-reset", "exec"), namespace)
+        return namespace[name]
+
+    def render(self, **overrides):
+        defaults = yaml.safe_load((ROLE / "defaults" / "main.yml").read_text()) | overrides
+        environment = Environment(undefined=StrictUndefined)
+        environment.filters["to_json"] = json.dumps
+        text = environment.from_string((ROLE / "templates" / "privileged.py.j2").read_text()).render(defaults)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "neo-agent-privileged"
+        path.write_text(text)
+        return path
+
+    def test_the_slots_and_their_profiles(self):
+        path = self.render(agentd_agent_slots=3, agentd_desktop_home="/home/admin")
+        slots, profiles = self.reset_function("helper_slots", path)()
+        self.assertEqual(slots, {1: "worker1", 2: "worker2", 3: "worker3"})
+        self.assertEqual(profiles, "/home/admin/chrome-profiles")
+
+    def test_none_without_slots_or_a_helper(self):
+        slots, _ = self.reset_function("helper_slots", self.render(agentd_agent_slots=0))()
+        self.assertEqual(slots, {})
+        self.assertEqual(self.reset_function("helper_slots", Path("/nonexistent"))(), ({}, None))
+
+
 class SudoersTests(unittest.TestCase):
     """The sudoers file as Ansible renders it (trim_blocks on): install-snap
     only when installs are on, and every rule on its own line."""

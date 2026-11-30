@@ -641,17 +641,75 @@ async def agents(p, out):
     p.check(await p.until("document.querySelector('#nav-needs-badge').hidden && !document.querySelector('#agents .agent-badge.is-needs')", 10),
             "…and its badge goes")
 
+    # The main agent gives Research a job: a row in its chat that opens it,
+    # where the message is the main agent's, not yours.
+    await p.js("location.hash = '#/chat'")
+    await p.until("document.querySelector('.composer textarea').placeholder === 'Ask your agent'", 10)
+    await send("ask research")
+    p.check(await p.until("[...document.querySelectorAll('.job-row')].some(r => r.textContent.includes('Asked Research'))", 20),
+            "the main agent gives Research a job: a row in its chat")
+    await p.shot(f"{out}/smoke-agent-job.png")
+    await p.js("[...document.querySelectorAll('.job-row')].find(r => r.textContent.includes('Asked Research')).click()")
+    p.check(await p.until("!!document.querySelector('.row-from-main .from-main') && document.querySelector('.composer textarea').placeholder === 'Ask Research'", 10),
+            "…which opens it in Research, from the main agent")
+    p.check(await p.until("document.querySelectorAll('#view-chat .row-agent').length > 0", 20), "…where Research answers")
+    # After reading outside content, a message to Research asks first, on a card.
+    await p.js("location.hash = '#/chat'")
+    await p.until("document.querySelector('.composer textarea').placeholder === 'Ask your agent'", 10)
+    await p.until(f"fetch('/api/v1/agents/{agent}').then(r => r.json()).then(a => a.state === 'idle')", 20)
+    await send("after reading, message research")
+    card = "document.querySelector('section[aria-label=\"Give Research this job?\"]')"
+    p.check(await p.until(f"!!{card}", 20), "after outside content, the main agent's message to Research is a card")
+    p.check(await p.js(f"{card}.textContent.includes('acme.example') && {card}.textContent.includes('outside content')"),
+            "…saying what it passes along, and why it asks")
+    await p.shot(f"{out}/smoke-agent-card.png")
+    await p.js(f"[...{card}.querySelectorAll('button')].find(b => b.textContent === 'Approve').click()")
+    p.check(await p.until("[...document.querySelectorAll('.job-row')].length >= 2", 20), "…and, approved, it goes")
+    await p.until(f"fetch('/api/v1/agents/{agent}').then(r => r.json()).then(a => a.state === 'idle')", 30)
+
+    # Waiting on a job: the chat says whom for, then carries on with its answer.
+    waiting = "(document.querySelector('#view-chat .working-time')?.textContent || '').startsWith('Waiting for Research')"
+    main_idle = "fetch('/api/v1/sessions/main').then(r => r.json()).then(s => s.state === 'idle')"
+    await p.until(main_idle, 20)
+    await send("wait for research")
+    p.check(await p.until(waiting, 20), "the main agent waits for Research's answer, and the chat says so")
+    p.check(await p.js("!document.querySelector('.composer .stop').hidden"), "…with Stop on hand")
+    p.check(await p.js("fetch('/api/v1/sessions/main').then(r => r.json()).then(s => s.state === 'working' && !s.needs_you)"),
+            "…working, as the conversations list has it, and not asking you")
+    await p.shot(f"{out}/smoke-agent-wait.png")
+    p.check(await p.until(f"{rows}.includes(\"Research's job\") && !{waiting}", 30), "…then carries on with its answer")
+    await p.until(main_idle, 20)
+    await p.until(f"fetch('/api/v1/agents/{agent}').then(r => r.json()).then(a => a.state === 'idle')", 30)
+    # Stop gives the wait up; the job carries on in Research.
+    await send("wait for research")
+    p.check(await p.until(waiting, 20), "waiting again")
+    await p.js("document.querySelector('.composer .stop').click()")
+    p.check(await p.until(f"{rows}.includes('Research carries on with the job in its own conversation')", 15),
+            "…Stop gives the wait up, and says the job carries on")
+    p.check(await p.until("[...document.querySelectorAll('.job-row')].at(-1).textContent.includes('(stopped waiting)')", 10),
+            "…on its row too")
+    p.check(await p.until(f"fetch('/api/v1/agents/{agent}').then(r => r.json()).then(a => a.state === 'idle')", 30),
+            "…and Research finishes the job")
+
     # Its page: renamed, and deleted with its name typed.
+    await p.js(f"location.hash = '#/chat/{home}'")
+    await p.until("document.querySelector('.composer textarea').placeholder === 'Ask Research'", 10)
     await p.js("location.hash = '#/agent'")
     p.check(await p.until("!document.querySelector('#view-agent').hidden && document.querySelector('#view-title').textContent === 'Research'", 10),
             "About this agent: its page")
     p.check(await p.until("document.querySelector('#view-agent').textContent.includes('Chrome is running')", 10),
             "…says its Chrome is running")
     await p.shot(f"{out}/smoke-agent-page.png")
-    await p.js("""(() => { const f = document.querySelectorAll('#view-agent form')[0];
+    # What it may do without asking: a site, listed once saved.
+    await p.js("""(() => { const f = [...document.querySelectorAll('#view-agent form')].find(f => f.textContent.includes('Allow another site'));
+        f.querySelector('input').value = 'acme.example'; f.querySelector('button[type=submit]').click(); })()""")
+    p.check(await p.until(f"fetch('/api/v1/agents/{agent}').then(r => r.json()).then(a => (a.allowance.sites || []).includes('acme.example'))", 10)
+            and await p.until("[...document.querySelectorAll('#view-agent .md-chip')].some(c => c.textContent === 'acme.example')", 10),
+            "…it may act without asking on a site you add")
+    await p.js("""(() => { const f = document.querySelector('#view-agent form.agent-form');
         f.querySelector('input.field').value = 'Market research'; f.querySelector('button[type=submit]').click(); })()""")
     p.check(await p.until(f"{switcher}.includes('Market research')", 10), "…renamed, in the switcher too")
-    await p.js("""(() => { const f = document.querySelectorAll('#view-agent form')[1];
+    await p.js("""(() => { const f = [...document.querySelectorAll('#view-agent form')].at(-1);
         const input = f.querySelector('input'); input.value = 'market research'; input.dispatchEvent(new Event('input'));
         f.querySelector('button[type=submit]').click(); })()""")
     p.check(await p.until(f"!{switcher}.includes('Market research') && !document.querySelector('#view-chat').hidden", 15),

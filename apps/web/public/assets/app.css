@@ -621,3 +621,12 @@ kbd { font: 600 0.85em var(--mono); border: 1px solid var(--slate); border-radiu
   .splash span, .working span { opacity: 0.6; }
 }
 .agent-text { margin: 0; max-width: 40rem; }
+/* The main agent's jobs (docs/project-agents.md). */
+.from-main { margin: 0 0 0.25rem; font-size: 0.78rem; font-weight: 600; color: var(--slate); text-align: right; }
+.row-from-main .bubble { background: var(--inset); border: 1px dashed var(--rule); color: var(--ink); }
+.job-row { display: flex; align-items: center; gap: 0.6rem; padding: 0.55rem 0.8rem; border: 1px solid var(--rule); border-radius: 0.7rem; color: var(--ink); text-decoration: none; background: var(--surface); }
+.job-row:hover { border-color: var(--slate); }
+.job-line { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-open { color: var(--slate); }
+.plan-agent { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.8rem; font-weight: 600; color: var(--slate); }
+.plan-agent .icon { width: 0.9rem; height: 0.9rem; }

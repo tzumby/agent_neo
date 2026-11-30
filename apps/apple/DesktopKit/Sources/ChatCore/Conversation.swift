@@ -40,6 +40,8 @@ public final class Conversation {
 
     public var busy: Bool { timeline.busy }
     public var stopping: Bool { timeline.stopping }
+    /// The agent its task waits on (tell_agent's `wait`), if any.
+    public var waitingFor: WaitingFor? { timeline.waitingFor }
     /// The seq of the oldest event loaded: changes with each older page.
     public var oldestLoaded: Int? { history.first?.seq }
 

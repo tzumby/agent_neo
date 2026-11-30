@@ -180,6 +180,11 @@ export class Store {
     return this.timeline.stopping;
   }
 
+  /** The agent the task waits on (tell_agent's wait): {name, job}, or null. */
+  get waitingFor() {
+    return this.timeline.waitingFor;
+  }
+
   /** What the desktop says about a conversation (title, state, queue), if it's known. */
   sessionInfo(id) {
     return this.sessions.find((s) => s.id === id) || this.archived?.find((s) => s.id === id) || this.looked.get(id) || null;

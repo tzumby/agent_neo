@@ -24,6 +24,8 @@ public struct AgentInfo: Decodable, Sendable, Equatable, Identifiable, Hashable 
     /// Whether its Chrome answers ("up", "down"); nil when not asked.
     public let browser: String?
     public let costToday: Double
+    /// Sites it may click, type and press keys on without asking (§7.3).
+    public let allowedSites: [String]
 
     /// agentd's colours (agents.rs), in its order.
     public static let colors = [
@@ -40,12 +42,13 @@ public struct AgentInfo: Decodable, Sendable, Equatable, Identifiable, Hashable 
         case homeSession = "home_session"
         case needsYou = "needs_you"
         case costToday = "cost_today"
+        case allowance
     }
 
     public init(
         id: String, name: String, color: String? = nil, purpose: String = "", homeSession: String,
         state: AgentSession.State = .idle, needsYou: String? = nil, slot: Int? = nil, browser: String? = nil,
-        costToday: Double = 0
+        costToday: Double = 0, allowedSites: [String] = []
     ) {
         self.id = id
         self.name = name
@@ -57,6 +60,7 @@ public struct AgentInfo: Decodable, Sendable, Equatable, Identifiable, Hashable 
         self.slot = slot
         self.browser = browser
         self.costToday = costToday
+        self.allowedSites = allowedSites
     }
 
     public init(from decoder: any Decoder) throws {
@@ -71,6 +75,8 @@ public struct AgentInfo: Decodable, Sendable, Equatable, Identifiable, Hashable 
         slot = try c.decodeIfPresent(Int.self, forKey: .slot)
         browser = try c.decodeIfPresent(String.self, forKey: .browser)
         costToday = try c.decodeIfPresent(Double.self, forKey: .costToday) ?? 0
+        struct Allowance: Decodable { let sites: [String]? }
+        allowedSites = (try? c.decodeIfPresent(Allowance.self, forKey: .allowance))??.sites ?? []
     }
 }
 
@@ -179,16 +185,21 @@ extension AgentClient {
         return try await post("/api/v1/agents", body: Body(name: name, color: color, purpose: purpose))
     }
 
-    /// Renames, recolours or rewrites what it's for.
-    public func updateAgent(_ id: String, name: String? = nil, color: String? = nil, purpose: String? = nil)
-        async throws -> AgentInfo
-    {
+    /// Renames, recolours, rewrites what it's for, or sets the sites it may
+    /// act on without asking (`allowedSites`, §7.3).
+    public func updateAgent(
+        _ id: String, name: String? = nil, color: String? = nil, purpose: String? = nil, allowedSites: [String]? = nil
+    ) async throws -> AgentInfo {
+        struct Allowance: Encodable { let sites: [String] }
         struct Body: Encodable {
             let name: String?
             let color: String?
             let purpose: String?
+            let allowance: Allowance?
         }
-        return try await send("PATCH", "/api/v1/agents/\(id)", body: Body(name: name, color: color, purpose: purpose))
+        return try await send(
+            "PATCH", "/api/v1/agents/\(id)",
+            body: Body(name: name, color: color, purpose: purpose, allowance: allowedSites.map(Allowance.init)))
     }
 
     /// Deletes an agent and everything of its. `confirm`: its name, as the

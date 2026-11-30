@@ -169,3 +169,122 @@ private func desktopWithAgents() -> StubAgentd {
     #expect(store.agents.isEmpty && store.agent == "main")
     #expect(!stub.requests.contains { $0.contains("agent=") })
 }
+
+private func event(_ seq: Int, _ kind: String, _ json: String) throws -> AgentEvent {
+    AgentEvent(seq: seq, kind: kind, data: try JSONDecoder().decode(JSONValue.self, from: Data(json.utf8)))
+}
+
+@Test func theMainAgentsJobsInTheChat() throws {
+    var timeline = ChatTimeline()
+    timeline.apply(
+        try event(
+            1, "approval.requested",
+            #"{"id":"c1","task":"t1","kind":"agent","to":"a1","to_name":"Research","message":"Check the prices","job":null,"pass":{"sites":["acme.example"],"commands":false},"tainted":true,"editable":true,"for_task":"messages to Research"}"#
+        ))
+    guard case .approval(let card) = timeline.items.last, let message = card.agentMessage else {
+        Issue.record("no agent card")
+        return
+    }
+    #expect(message.name == "Research" && message.to == "a1" && message.message == "Check the prices" && message.job == nil)
+    #expect(message.sites == ["acme.example"] && !message.commands)
+    #expect(card.tainted && card.editable && card.forTask == "messages to Research")
+    timeline.apply(
+        try event(2, "agent.job", #"{"task":"t1","to":"a1","to_name":"Research","job":"j1","message":"Check the prices","queued":true}"#))
+    guard case .job(let job) = timeline.items.last else {
+        Issue.record("no job row")
+        return
+    }
+    #expect(job.name == "Research" && job.job == "j1" && job.queued)
+    // In the job's conversation: the main agent's words.
+    var jobChat = ChatTimeline()
+    jobChat.apply(try event(3, "message", #"{"role":"user","text":"Check the prices","task":"t2","from":"main"}"#))
+    guard case .user(let first) = jobChat.items.first else {
+        Issue.record("no message")
+        return
+    }
+    #expect(first.fromMain)
+}
+
+@Test func waitingOnAJobStaysBusyUntilItsAnsweredOrGivenUp() throws {
+    var timeline = ChatTimeline()
+    timeline.apply(try event(1, "task.started", #"{"task":"t1"}"#))
+    timeline.apply(
+        try event(
+            2, "agent.job",
+            #"{"task":"t1","to":"a1","to_name":"Research","job":"j1","message":"Find the price","queued":true,"wait":true}"#))
+    timeline.apply(try event(3, "task.paused", #"{"task":"t1","wait":"w1","to":"a1","to_name":"Research","job":"j1"}"#))
+    #expect(timeline.busy, "Stop stays on hand")
+    #expect(timeline.waitingFor == WaitingFor(name: "Research", job: "j1"))
+    guard case .job(let waiting) = timeline.items.last else {
+        Issue.record("no job row")
+        return
+    }
+    #expect(waiting.wait && waiting.state == " (waiting its turn)")
+    timeline.apply(try event(4, "agent.waited", #"{"task":"t1","id":"w1","job":"j1","status":"done"}"#))
+    timeline.apply(try event(5, "task.resumed", #"{"task":"t1"}"#))
+    #expect(timeline.busy && timeline.waitingFor == nil)
+    guard case .job(let answered) = timeline.items.last else {
+        Issue.record("no job row")
+        return
+    }
+    #expect(answered.ended == "done" && answered.state.isEmpty)
+    // A card, by contrast, frees the chat.
+    timeline.apply(try event(6, "task.paused", #"{"task":"t1","approval":"c1"}"#))
+    #expect(!timeline.busy && timeline.waitingFor == nil)
+
+    // Stop gives the wait up: its row says so.
+    var stopped = ChatTimeline()
+    stopped.apply(try event(1, "task.started", #"{"task":"t2"}"#))
+    stopped.apply(
+        try event(2, "agent.job", #"{"task":"t2","to":"a1","to_name":"Research","job":"j2","message":"Send it","wait":true}"#))
+    stopped.apply(try event(3, "task.paused", #"{"task":"t2","wait":"w2","to_name":"Research","job":"j2"}"#))
+    stopped.apply(try event(4, "agent.waited", #"{"task":"t2","id":"w2","job":"j2","status":"given_up"}"#))
+    stopped.apply(try event(5, "task.finished", #"{"task":"t2","status":"cancelled"}"#))
+    #expect(!stopped.busy && stopped.waitingFor == nil)
+    guard case .job(let given) = stopped.items.last else {
+        Issue.record("no job row")
+        return
+    }
+    #expect(given.state == " (stopped waiting)")
+}
+
+@Test func allowancesPlanStepsForAgentsAndWhatTheyCover() throws {
+    let research = try JSONDecoder().decode(
+        AgentInfo.self, from: Data(#"{"id":"a1","name":"Research","home_session":"h1","allowance":{"sites":["acme.example"]}}"#.utf8))
+    #expect(research.allowedSites == ["acme.example"])
+    let main = try JSONDecoder().decode(AgentInfo.self, from: Data(#"{"id":"main","name":"Main","allowance":{}}"#.utf8))
+    #expect(main.allowedSites.isEmpty)
+
+    // A plan card: Research's step's site and commands are Research's.
+    var timeline = ChatTimeline()
+    timeline.apply(
+        try event(
+            1, "approval.requested",
+            #"{"id":"p1","task":"t1","kind":"plan","editable":true,"steps":[{"step":"Read the log","status":"pending","site":"logs.example"},{"step":"Have Research file it","status":"pending","agent":"Research","agent_id":"a1","site":"acme.example","shell":true}],"covers":{"sites":["logs.example"],"agents":{"a1":{"name":"Research","sites":["acme.example"],"shell":true}}}}"#
+        ))
+    guard case .approval(let card) = timeline.items.last, let plan = card.plan else {
+        Issue.record("no plan card")
+        return
+    }
+    #expect(plan.steps[1].agent == "Research" && plan.steps[1].agentID == "a1")
+    let covered = plan.covers.needed(by: plan.steps)
+    #expect(covered.sites == ["logs.example"] && !covered.shell, "not the main agent's")
+    #expect(covered.agents == [PlanCovers.AgentPass(id: "a1", name: "Research", sites: ["acme.example"], shell: true)])
+    let said = covered.phrases.last!.pieces.map(\.text).joined()
+    #expect(said.hasPrefix("messaging Research (letting it click, type and press keys on acme.example"), "\(said)")
+    // Taking a chip off keeps the step Research's; an edit sends its agent back.
+    let edited = plan.steps[1].removing(need: 0)
+    #expect(edited.agent == "Research" && edited.agentID == "a1" && edited.site == nil && edited.shell)
+    #expect(plan.covers.needed(by: [plan.steps[0]]).agents.isEmpty)
+
+    // A browser action its allowance let through: "Allowed for Research".
+    timeline.apply(
+        try event(
+            2, "approval.plan",
+            #"{"task":"t2","allowance":true,"allowed_for":"Research","card":{"kind":"browser","action":"click","site":"acme.example"}}"#))
+    guard case .covered(let line) = timeline.items.last else {
+        Issue.record("no record")
+        return
+    }
+    #expect(line.allowance && line.allowedFor == "Research")
+}

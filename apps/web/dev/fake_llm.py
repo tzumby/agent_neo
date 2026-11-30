@@ -18,6 +18,12 @@ last user message, with no real model and no key.
   agentd asks for notes; it saves them, carries on from the checkpoint and
   looks back at what was removed (run.sh makes a checkpoint come early). With
   them off it answers after eight steps
+- "ask research": the main agent gives the agent named Research a job
+  (tell_agent; make one in the app first), which goes at once
+- "after reading, message research": reads a command's output, then messages
+  Research, passing a site along: after outside content, an agent card
+- "wait for research": gives Research a job and waits for its answer (which
+  takes Research six seconds), then carries on with it
 - anything else: a Markdown answer with a table, a list and code
 
 It also answers agentd's supervisor (a system prompt starting "(agentd
@@ -61,6 +67,16 @@ SLOW_SCRIPTS = {"make a plan"}
 # Each ends in a card that asks about text, to try editing it (but the plan's
 # and the endless check's).
 SCRIPTS = {
+    # The main agent and the person's agents (docs/project-agents.md). The
+    # messages steer clear of the triggers below: Research answers them too.
+    "ask research": [("tell_agent", {"agent": "Research", "message": "Find the Pro plan's price on Acme's pricing page."})],
+    "wait for research": [("tell_agent", {"agent": "Research", "message": "Take it slow: find the Team price on Acme's pricing page.",
+                                           "wait": True})],
+    "after reading, message research": [
+        ("run_shell", {"command": "echo outside content", "summary": "Print a line"}),
+        ("tell_agent", {"agent": "Research", "message": "Find what changed in the release notes.",
+                        "pass": {"sites": ["acme.example"]}}),
+    ],
     "make a plan": [
         plan("pending", "pending", "pending"),
         plan("in_progress", "pending", "pending"),

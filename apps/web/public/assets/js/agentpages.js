@@ -123,6 +123,7 @@ export function mountAgent(store, view, { onTitle }) {
         h("p", { class: "lede agent-lede" }, agentDot(agent), agent.purpose || "No purpose given."),
         h("a", { class: "button", href: chatHash(homeOf(agent)) }, icon("chat"), "Chat")),
       browserSection(agent),
+      allowanceSection(agent),
       aboutSection(agent),
       deleteSection(agent));
   }
@@ -144,6 +145,44 @@ export function mountAgent(store, view, { onTitle }) {
         `${agent.name} has a Chrome of its own, with its own sign-ins and cookies. Open it on the desktop to sign in to this project's accounts (a Gmail of its own, say). The main agent's Chrome and the other agents' never see them. `,
         h("span", { class: browser === "down" ? "error" : "strong" }, state)),
       h("div", { class: "card-actions card-actions-start" }, open));
+  }
+
+  // Sites it may click, type and press keys on without asking (§7.3).
+  function allowanceSection(agent) {
+    const sites = Array.isArray(agent.allowance?.sites) ? agent.allowance.sites : [];
+    const problem = h("p", { class: "error", hidden: true });
+    const save = (next) => busyButton(add, async () => {
+      try {
+        await store.updateAgent(agent.id, { allowance: { sites: next } });
+        problem.hidden = true;
+        document.activeElement?.blur();
+        render();
+      } catch (error) {
+        problem.hidden = false;
+        problem.textContent = error.message;
+      }
+    });
+    const host = h("input", { class: "field mono", placeholder: "mail.google.com", spellcheck: "false", autocapitalize: "off", "aria-label": "Site" });
+    const add = h("button", { class: "button", type: "submit" }, "Allow site");
+    const form = h("form", { class: "key-form" }, h("label", { class: "label" }, "Allow another site", host), problem, h("div", { class: "card-actions" }, add));
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const value = host.value.trim();
+      if (!value) return host.focus();
+      save([...sites, value]);
+    });
+    const rows = sites.map((site) => {
+      const remove = h("button", { class: "button button-quiet", type: "button" }, "Remove");
+      remove.addEventListener("click", () => save(sites.filter((s) => s !== site)));
+      return h("li", { class: "list-row" }, h("div", { class: "list-main" }, h("p", null, h("code", { class: "md-chip" }, site))),
+        h("div", { class: "list-actions" }, remove));
+    });
+    return h("section", { class: "settings-group" },
+      h("h2", { class: "page-h2" }, "May act without asking on"),
+      h("p", { class: "muted agent-text" },
+        `On these sites, ${agent.name} clicks, types and presses keys without a card first, in its conversations and the main agent's jobs (not its scheduled tasks), also after it has read a page or an email. Each site covers the rest of its domain. Only its own Chrome, so only this project's accounts. Commands, keys and anything else still ask.`),
+      rows.length ? h("ul", { class: "list" }, rows) : h("p", { class: "muted" }, "None: everything asks you."),
+      form);
   }
 
   function aboutSection(agent) {

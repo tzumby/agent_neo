@@ -90,6 +90,7 @@ impl From<anyhow::Error> for SessionError {
 
 /// What the conversations' states are worked out from, read once for a list.
 struct Facts {
+    /// Working, or waiting on another agent's job (its lane free meanwhile).
     running: HashSet<String>,
     /// The newest waiting card's kind, by conversation.
     cards: HashMap<String, String>,
@@ -191,11 +192,13 @@ impl Agent {
     }
 
     /// Starts queued messages while there's room: oldest first, one per
-    /// conversation, never in one that's working or waiting on a card, and
-    /// not while the budget is used up. Called whenever a slot may have
-    /// freed: a task ends or parks, Stop, the budget changes, the month
-    /// turns over (the scheduler's minute), agentd starts.
+    /// conversation, never in one that's working or waiting on a card or a
+    /// job, and not while the budget is used up. Called whenever a slot may
+    /// have freed: a task ends or parks, Stop, the budget changes, the month
+    /// turns over (the scheduler's minute), agentd starts. First, tasks
+    /// waiting on a job that has ended carry on.
     pub fn pump(self: &Arc<Self>) {
+        self.wake_waits();
         loop {
             if self.budget_paused() {
                 return;
@@ -206,11 +209,15 @@ impl Agent {
                 if working >= self.cfg.max_parallel_tasks {
                     return;
                 }
-                let (Ok(heads), Ok(waiting)) = (self.store.queue_heads(), self.store.waiting_sessions())
-                else {
+                let (Ok(heads), Ok(mut waiting), Ok(waited)) = (
+                    self.store.queue_heads(),
+                    self.store.waiting_sessions(),
+                    self.store.waited_sessions(),
+                ) else {
                     tracing::error!("couldn't read the queued messages");
                     return;
                 };
+                waiting.extend(waited);
                 let free = |session: &str| {
                     !waiting.contains(session) && lanes.get(session).is_none_or(|lane| lane.running.is_none())
                 };
@@ -226,6 +233,10 @@ impl Agent {
                     }
                 }
                 let task = short_id();
+                // A task waiting on this job message follows its task now.
+                if let Err(err) = self.store.set_wait_task(&next.id, &task) {
+                    tracing::error!(%err, "couldn't note a job's task for the task waiting on it");
+                }
                 let lane = lanes.entry(next.session.clone()).or_insert_with(Lane::new);
                 lane.running = Some(task.clone());
                 lane.cancel.send_replace(false);
@@ -244,7 +255,8 @@ impl Agent {
     }
 
     /// Stop in a conversation: stops its running task, or gives up on the
-    /// one parked on a card, and drops its queued messages.
+    /// one parked on a card or waiting on another agent's job (which
+    /// carries on), and drops its queued messages.
     pub fn stop(self: &Arc<Self>, session: &str) -> Stopped {
         // First, so the end of the task doesn't start the next one.
         let dropped = self.drop_queue(session);
@@ -340,8 +352,10 @@ impl Agent {
             // Newest first: the newest card's kind stays.
             cards.entry(session).or_insert(kind);
         }
+        let mut running: HashSet<String> = self.working().into_iter().map(|(session, _)| session).collect();
+        running.extend(self.store.waited_sessions().unwrap_or_default());
         Facts {
-            running: self.working().into_iter().map(|(session, _)| session).collect(),
+            running,
             cards,
             actions: self
                 .store

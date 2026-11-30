@@ -23,6 +23,8 @@ public struct AgentUsage: Decodable, Sendable, Equatable {
     public let bySession: [SessionCost]
     /// At most 10; a deleted schedule has no name.
     public let bySchedule: [ScheduleCost]
+    /// This month by agent, most expensive first (agentd 0.29.0; empty before).
+    public let byAgent: [AgentCost]
     public let budget: Budget?
 
     public struct Day: Decodable, Sendable, Equatable, Identifiable {
@@ -133,6 +135,36 @@ public struct AgentUsage: Decodable, Sendable, Equatable {
         }
     }
 
+    public struct AgentCost: Decodable, Sendable, Equatable, Identifiable {
+        /// `main` for the main agent.
+        public let id: String
+        /// nil: the agent was deleted.
+        public let name: String?
+        public let cost: Double
+        public let runs: Int
+        /// What it cost today.
+        public let today: Double
+
+        public var isMain: Bool { id == AgentSession.main }
+
+        enum CodingKeys: String, CodingKey { case id, name, cost, runs, today }
+
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(String.self, forKey: .id)
+            name = try c.decodeIfPresent(String.self, forKey: .name)
+            cost = try c.decodeIfPresent(Double.self, forKey: .cost) ?? 0
+            runs = try c.decodeIfPresent(Int.self, forKey: .runs) ?? 0
+            today = try c.decodeIfPresent(Double.self, forKey: .today) ?? 0
+        }
+    }
+
+    /// The breakdown by agent worth showing: empty while the main agent is the
+    /// only one that ran, since it would say nothing the totals don't.
+    public var agentsWorthShowing: [AgentCost] {
+        byAgent.contains { !$0.isMain } ? byAgent : []
+    }
+
     enum CodingKeys: String, CodingKey {
         case currency, estimated, timezone, month, today, daily, budget
         case thisMonth = "this_month"
@@ -142,6 +174,7 @@ public struct AgentUsage: Decodable, Sendable, Equatable {
         case byModel = "by_model"
         case bySession = "by_session"
         case bySchedule = "by_schedule"
+        case byAgent = "by_agent"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -162,6 +195,7 @@ public struct AgentUsage: Decodable, Sendable, Equatable {
         byModel = try c.decodeIfPresent([ModelCost].self, forKey: .byModel) ?? []
         bySession = try c.decodeIfPresent([SessionCost].self, forKey: .bySession) ?? []
         bySchedule = try c.decodeIfPresent([ScheduleCost].self, forKey: .bySchedule) ?? []
+        byAgent = try c.decodeIfPresent([AgentCost].self, forKey: .byAgent) ?? []
         budget = try c.decodeIfPresent(Budget.self, forKey: .budget)
     }
 }

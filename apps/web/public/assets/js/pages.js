@@ -7,7 +7,7 @@ import { busyButton, day, fill, h, icon, when } from "./dom.js";
 import { isValidName, normalizedName } from "./keys.js";
 import { keyLabel, keySource, modelKeyForm, providerOf, savedWords } from "./modelkeys.js";
 import { deviceLabel, fromBase64Url, iosOutsideHomeScreen, ownSubscription, pushState, pushSupported } from "./push.js";
-import { axisMoney, budgetShare, chartDays, compact, kindRows, modelName, money, niceCeiling, shortDate, todayIn } from "./usage.js";
+import { agentRows, axisMoney, budgetShare, chartDays, compact, kindRows, modelName, money, niceCeiling, shortDate, todayIn } from "./usage.js";
 
 // --- Conversations -------------------------------------------------------------------
 
@@ -815,6 +815,9 @@ function breakdowns(u) {
   };
   const list = (value) => (Array.isArray(value) ? value : []);
   const kinds = kindRows(u.by_kind).filter((k) => k.cost > 0);
+  const agents = agentRows(u.by_agent).map((a) => ({
+    name: a.name, cost: a.cost, detail: a.today > 0 ? `${runs(a.runs)} · ${money(a.today)} today` : runs(a.runs),
+  }));
   const models = list(u.by_model).map((m) => {
     const tokens = [`${compact(m.input_tokens)} in`, `${compact(m.output_tokens)} out`];
     if (m.cached_tokens > 0) tokens.push(`${compact(m.cached_tokens)} cached`);
@@ -826,6 +829,7 @@ function breakdowns(u) {
     h("h2", { class: "page-h2" }, "This month"),
     h("div", { class: "breakdowns" },
       group("By kind", kinds, "Nothing yet this month."),
+      agents.length ? group("By agent", agents, "") : null,
       group("By model", models, "No model calls yet this month."),
       group("By conversation", sessions, "No chats yet this month."),
       group("By schedule", schedules, "No scheduled runs this month.")));

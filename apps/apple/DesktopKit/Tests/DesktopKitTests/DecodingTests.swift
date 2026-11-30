@@ -231,6 +231,23 @@ import Testing
     #expect(usage.bySession.first?.title == "Plan the trip")
     #expect(usage.bySchedule.map(\.name) == ["Morning check", nil])
     #expect(usage.budget?.paused == false && usage.budget?.month == nil)
+    #expect(usage.byAgent.isEmpty && usage.agentsWorthShowing.isEmpty, "a desktop before agents")
+}
+
+@Test func usageByAgentShowsOnceAnotherAgentRan() throws {
+    let only = try JSONDecoder().decode(
+        AgentUsage.self, from: Data(#"{"by_agent":[{"id":"main","name":"Main","cost":4,"runs":9,"today":1}]}"#.utf8))
+    #expect(only.byAgent.count == 1 && only.agentsWorthShowing.isEmpty)
+    let both = try JSONDecoder().decode(
+        AgentUsage.self,
+        from: Data(#"""
+            {"by_agent":[{"id":"a1","name":"Research","cost":3.25,"runs":7,"today":0.5},
+                         {"id":"main","name":"Main","cost":1.5,"runs":4,"today":0},
+                         {"id":"a2","name":null,"cost":0.2,"runs":1}]}
+            """#.utf8))
+    #expect(both.agentsWorthShowing.map(\.id) == ["a1", "main", "a2"])
+    #expect(both.byAgent[0].today == 0.5 && both.byAgent[2].name == nil && both.byAgent[2].today == 0)
+    #expect(both.byAgent[1].isMain)
 }
 
 @Test func theBudgetIsSetOrRemovedWithAnExplicitNull() throws {

@@ -246,19 +246,28 @@ class Desktop:
                  pages: dict | None = None, agents: list | None = None):
         self.dir = Path(tempfile.mkdtemp(prefix="agentd-eval-"))
         self.binary = agentd
+        self.site, self.chromes, self.agentd, self.log = None, [], None, None
+        try:
+            self._set_up(memory_v2, model, llm, more, pages, agents)
+        except BaseException:
+            # Nothing is left running when the desktop doesn't come up (a
+            # Chrome or agentd that doesn't answer); its files stay, for the log.
+            self.close(keep=True)
+            raise
+
+    def _set_up(self, memory_v2: str, model: str, llm: dict, more: dict | None, pages: dict | None,
+                agents: list | None):
         slots = len(agents or [])
         cdp, port = free_ports(slots + 1), free_port()
         self.base = f"http://127.0.0.1:{port}"
         # A scenario's pages, as a site of their own: the browser tools refuse
         # local addresses, so Chrome is told where handbook.test is.
-        self.site = None
         mapped = []
         if pages:
             site_port, self.site = serve(pages)
             mapped = [f"--host-resolver-rules=MAP handbook.test 127.0.0.1:{site_port}"]
         # The main agent's Chrome, then one per agent (its slot), each with
         # its own profile.
-        self.chromes = []
         for slot in range(slots + 1):
             self.chromes.append(subprocess.Popen(
                 [CHROME, "--headless=new", f"--remote-debugging-port={cdp + slot}",
@@ -291,7 +300,6 @@ class Desktop:
         }
         self.log_path = self.dir / "agentd.log"
         self.log = open(self.log_path, "w")
-        self.agentd = None
         self.start()
         self.db = self.dir / "state" / "agentd.db"
         self.poke_id = None
@@ -547,14 +555,16 @@ class Desktop:
     def close(self, keep: bool):
         if self.site:
             self.site.shutdown()
-        self.stop()
+        if self.agentd:
+            self.stop()
         for chrome in self.chromes:
             chrome.terminate()
             try:
                 chrome.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 chrome.kill()
-        self.log.close()
+        if self.log:
+            self.log.close()
         if not keep:
             shutil.rmtree(self.dir, ignore_errors=True)
 

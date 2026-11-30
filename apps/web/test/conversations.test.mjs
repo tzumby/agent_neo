@@ -10,7 +10,7 @@ import {
 } from "../public/assets/js/conversations.js";
 import { Store } from "../public/assets/js/store.js";
 import { Timeline } from "../public/assets/js/timeline.js";
-import { axisMoney, budgetShare, chartDays, kindRows, modelName, money, niceCeiling, todayIn } from "../public/assets/js/usage.js";
+import { agentRows, axisMoney, budgetShare, chartDays, kindRows, modelName, money, niceCeiling, todayIn } from "../public/assets/js/usage.js";
 
 let seq = 0;
 const ev = (kind, data = {}) => ({ seq: ++seq, ts: "2026-11-24T08:00:00Z", kind, data });
@@ -392,6 +392,18 @@ test("usage: the scale, money and the budget", () => {
   assert.deepEqual([over.fill, over.percent, over.tone], [1, 122, "over"]);
   assert.deepEqual(kindRows({ chat: 30.1, scheduled: 9.8, tidy_up: 1.3, other: 0 }).map((k) => k.name),
     ["Chat", "Scheduled runs", "Memory tidy-up", "other"]);
+});
+
+test("usage by agent shows only once another agent ran", () => {
+  assert.deepEqual(agentRows([{ id: "main", name: "Main", cost: 4, runs: 9, today: 1 }]), []);
+  assert.deepEqual(agentRows(undefined), []);
+  const rows = agentRows([
+    { id: "main", name: "Main", cost: 1.5, runs: 4, today: 0 },
+    { id: "a1", name: "Research", cost: 3.25, runs: 7, today: 0.5 },
+    { id: "a2", name: null, cost: 0.2, runs: 1 },
+  ]);
+  assert.deepEqual(rows.map((r) => r.name), ["Research", "Main agent", "A deleted agent"]);
+  assert.deepEqual([rows[0].cost, rows[0].runs, rows[0].today, rows[2].today], [3.25, 7, 0.5, 0]);
 });
 
 test("models have names for people", () => {

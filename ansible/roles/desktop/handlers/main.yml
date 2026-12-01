@@ -10,3 +10,8 @@
     name: neo-agent-browser-guard
     state: reloaded
     daemon_reload: true
+
+# Only the agents' Chromes that run: a slot no agent has stays stopped.
+- name: Restart the agents' Chromes
+  ansible.builtin.command: systemctl --no-block try-restart 'neo-chrome@*.service'
+  changed_when: true

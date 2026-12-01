@@ -192,9 +192,10 @@ endif
 # or a home desktop (SSH).
 DESKTOP = $(if $(IS_HOME),$(HOME_TARGET),$(INSTANCE))
 
-agentd-reset: ## Wipe the agent clean: chat, memories, schedules, keys, and Chrome's profile (asks first): FILES=1 KEEP_COPY=1 RESTORE=1 DRY_RUN=1
+agentd-reset: ## Wipe the agent clean: chat, memories, schedules, keys, and Chrome's profile (asks first): FILES=1 AGENTS=1 KEEP_COPY=1 RESTORE=1 DRY_RUN=1
 	$(if $(IS_HOME),$(need_home))
-	scripts/agentd-reset.py $(DESKTOP) $(if $(IS_HOME),--name $(TAILNET_NAME)) $(if $(FILES),--files) $(if $(KEEP_COPY),--keep-copy) \
+	scripts/agentd-reset.py $(DESKTOP) $(if $(IS_HOME),--name $(TAILNET_NAME)) $(if $(FILES),--files) $(if $(AGENTS),--agents) \
+	  $(if $(KEEP_COPY),--keep-copy) \
 	  $(if $(RESTORE),--restore) $(if $(DRY_RUN),--dry-run)
 
 agentd-telemetry: ## Where the model tokens go, per task (DAYS=7); one task call by call (TASK=id); all rows to a file (EXPORT=file.json)

@@ -25,10 +25,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::watch;
 
+#[derive(Clone)]
 pub struct Shell {
     /// Empty: run as agentd's own user, directly (local development only).
     pub run_as: String,
     pub workdir: PathBuf,
+    /// 0: worker, the main agent's shell user; N: agent slot N's
+    /// (docs/project-agents.md), whose user and folders the helper knows.
+    pub slot: usize,
 }
 
 pub const PRIVILEGED_HELPER: &str = "/usr/local/libexec/neo-agent-privileged";
@@ -311,6 +315,44 @@ async fn stop_worker(unit: &str) -> Result<()> {
 }
 
 impl Shell {
+    /// Agent slot `slot`'s shell. In local development (no RUN_AS) its
+    /// commands run in a folder of WORKDIR's of their own.
+    pub fn for_slot(&self, slot: usize) -> Shell {
+        let workdir = if self.run_as.is_empty() && slot > 0 {
+            self.workdir.join(format!("agent-{slot}"))
+        } else {
+            self.workdir.clone()
+        };
+        Shell {
+            run_as: self.run_as.clone(),
+            workdir,
+            slot,
+        }
+    }
+
+    /// What the privileged helper's run-worker reads: a slot's command names
+    /// its slot (worker's, slot 0, doesn't, as before agents).
+    fn worker_request(
+        &self,
+        unit: &str,
+        command: &str,
+        timeout_secs: u64,
+        route: Route,
+        keys: &BTreeMap<&String, String>,
+    ) -> serde_json::Value {
+        let route = match route {
+            Route::Proxy => "proxy",
+            Route::Direct => "direct",
+        };
+        let mut request = json!({
+            "unit": unit, "command": command, "seconds": timeout_secs, "route": route, "keys": keys,
+        });
+        if self.slot > 0 {
+            request["slot"] = json!(self.slot);
+        }
+        request
+    }
+
     /// `saved`: every saved key's (name, value), redacted from the output
     /// before it's cut to size, along with the values `keys` gave this command.
     pub async fn run(
@@ -330,6 +372,7 @@ impl Shell {
             .map(|key| std::fs::read_to_string(&key.path).map(|value| (&key.name, value.trim().to_string())))
             .collect::<std::io::Result<BTreeMap<_, _>>>()?;
         let (mut process, request) = if local {
+            std::fs::create_dir_all(&self.workdir).context("making the work folder")?;
             let mut process = Command::new("/bin/bash");
             process
                 .args(["--noprofile", "--norc", "-c"])
@@ -348,13 +391,8 @@ impl Shell {
         } else {
             let mut process = privileged("run-worker");
             process.stdin(Stdio::piped());
-            let route = match route {
-                Route::Proxy => "proxy",
-                Route::Direct => "direct",
-            };
-            let request = serde_json::to_vec(&json!({
-                "unit": unit, "command": command, "seconds": timeout_secs, "route": route, "keys": key_values,
-            }))?;
+            let request =
+                serde_json::to_vec(&self.worker_request(&unit, command, timeout_secs, route, &key_values))?;
             (process, request)
         };
         process
@@ -421,6 +459,7 @@ mod tests {
         Shell {
             run_as: run_as.into(),
             workdir: "/home/worker/work".into(),
+            slot: 0,
         }
     }
 
@@ -474,6 +513,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.code, Some(3));
+    }
+
+    #[tokio::test]
+    async fn an_agents_commands_run_as_its_slot_and_in_a_folder_of_their_own() {
+        // On a desktop: the helper's request names the slot; worker's doesn't.
+        let desktop = shell("worker");
+        let key = "GITHUB_TOKEN".to_string();
+        let keys = BTreeMap::from([(&key, "v".to_string())]);
+        let main = desktop.worker_request("agentd-cmd-0123456789ab", "ls", 10, Route::Proxy, &keys);
+        assert!(main.get("slot").is_none());
+        let research =
+            desktop
+                .for_slot(2)
+                .worker_request("agentd-cmd-0123456789ab", "ls", 10, Route::Proxy, &keys);
+        assert_eq!(research["slot"], 2);
+        assert_eq!(research["keys"]["GITHUB_TOKEN"], "v");
+        assert_eq!(
+            desktop.for_slot(2).workdir,
+            desktop.workdir,
+            "the helper picks the folder"
+        );
+        // In local development: a folder of WORKDIR's per slot.
+        let dir = std::env::temp_dir().join(format!("agentd-slots-{}", uuid::Uuid::new_v4().simple()));
+        let local = Shell {
+            workdir: dir.clone(),
+            ..shell("")
+        };
+        let (_stop, mut cancel) = watch::channel(false);
+        let out = local
+            .for_slot(1)
+            .run("pwd", 10, &[], &[], Route::Proxy, &mut cancel)
+            .await
+            .unwrap();
+        assert!(out.text.ends_with("agent-1"), "{}", out.text);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

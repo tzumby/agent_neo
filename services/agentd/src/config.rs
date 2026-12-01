@@ -31,6 +31,10 @@ pub struct Config {
     /// helper of the chat model's provider.
     pub consolidation_model: String,
     pub cdp_url: String,
+    /// How many agents the user can create beyond the main agent
+    /// (docs/project-agents.md): slot N's Chrome listens on CDP_URL's port
+    /// plus N, and its shell user is RUN_AS followed by N. 0: none.
+    pub agent_slots: usize,
     pub state_dir: PathBuf,
     pub workdir: PathBuf,
     /// User that shell commands run as, in a hardened systemd unit. Not the
@@ -166,6 +170,10 @@ impl Config {
             model: get("MODEL", provider.models()[0]),
             consolidation_model: get("CONSOLIDATION_MODEL", ""),
             cdp_url: get("CDP_URL", "http://127.0.0.1:9222"),
+            agent_slots: get("AGENT_SLOTS", "0")
+                .parse::<usize>()
+                .context("AGENT_SLOTS")?
+                .min(MAX_AGENT_SLOTS),
             state_dir: get("STATE_DIR", "/var/lib/agentd").into(),
             workdir: get("WORKDIR", "/home/worker/work").into(),
             run_as: std::env::var("RUN_AS").unwrap_or_else(|_| get("RUN_AS", "worker")),
@@ -207,5 +215,35 @@ impl Config {
                 .parse()
                 .context("CHECKPOINT_FORCE_CHARS")?,
         })
+    }
+}
+
+/// At most this many agents beside the main agent: each has a Chrome.
+pub const MAX_AGENT_SLOTS: usize = 9;
+
+/// Slot N's DevTools endpoint: `base`'s port plus N (`http://127.0.0.1:9222`
+/// and slot 2: `http://127.0.0.1:9224`). None for a base without a port.
+pub fn slot_cdp_url(base: &str, slot: usize) -> Option<String> {
+    let mut url = reqwest::Url::parse(base).ok()?;
+    let port = url
+        .port_or_known_default()?
+        .checked_add(u16::try_from(slot).ok()?)?;
+    url.set_port(Some(port)).ok()?;
+    Some(url.as_str().trim_end_matches('/').to_string())
+}
+
+#[cfg(test)]
+mod slot_tests {
+    #[test]
+    fn a_slots_chrome_is_on_the_next_ports() {
+        assert_eq!(
+            super::slot_cdp_url("http://127.0.0.1:9222", 2).as_deref(),
+            Some("http://127.0.0.1:9224")
+        );
+        assert_eq!(
+            super::slot_cdp_url("http://127.0.0.1:9333/", 1).as_deref(),
+            Some("http://127.0.0.1:9334")
+        );
+        assert_eq!(super::slot_cdp_url("not a url", 1), None);
     }
 }

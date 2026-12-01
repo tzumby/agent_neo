@@ -10,7 +10,8 @@ struct ChatRow: View, Equatable {
 
     var body: some View {
         switch item {
-        case .user(let message): UserBubble(text: message.text)
+        case .user(let message):
+            if message.fromMain { MainAgentBubble(text: message.text) } else { UserBubble(text: message.text) }
         case .assistant(let message):
             if message.quiet { QuietLine(text: message.text) } else { AssistantMessage(text: message.text) }
         case .report(let report): ReportRow(report: report)
@@ -31,6 +32,8 @@ struct ChatRow: View, Equatable {
                 AppApprovalCard(approval: approval, action: action)
             } else if let install = approval.install {
                 InstallApprovalCard(approval: approval, install: install)
+            } else if let message = approval.agentMessage {
+                AgentMessageCard(approval: approval, message: message)
             } else {
                 ApprovalCard(approval: approval)
             }
@@ -38,7 +41,147 @@ struct ChatRow: View, Equatable {
         case .image(let picture): PictureRow(picture: picture)
         case .plan(let plan): PlanRow(plan: plan)
         case .covered(let action): CoveredRow(action: action)
+        case .job(let job): JobRow(job: job)
         }
+    }
+}
+
+// MARK: - The main agent's jobs (docs/project-agents.md)
+
+/// A job's message in the agent's conversation: the main agent's words, not
+/// the user's, so not in the user's bubble.
+private struct MainAgentBubble: View {
+    let text: String
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            Text("From the main agent")
+                .font(.app(.caption).weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(text)
+                .textSelection(.enabled)
+                .lineSpacing(2)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .background(Theme.inset, in: .rect(cornerRadius: 24))
+                .overlay(RoundedRectangle(cornerRadius: 24).strokeBorder(Theme.border, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .padding(.leading, 56)
+    }
+}
+
+/// "For Research" on a plan step: its site and commands are that agent's.
+private struct AgentStepLabel: View {
+    let name: String
+
+    var body: some View {
+        Label("For \(name)", systemImage: "bubble.left.and.bubble.right")
+            .font(.app(.caption).weight(.semibold))
+            .foregroundStyle(.secondary)
+    }
+}
+
+/// "Asked Research: …": a job the main agent gave, which opens its conversation.
+private struct JobRow: View {
+    let job: AgentJob
+    @Environment(\.openConversation) private var openConversation
+
+    var body: some View {
+        Button {
+            openConversation?.open(job.job)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "bubble.left.and.bubble.right").foregroundStyle(.secondary)
+                (Text("Asked \(job.name)").bold() + Text(job.state)
+                    + Text(": \(job.message.split(separator: "\n").first.map(String.init) ?? "")"))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.right").font(.app(.caption).weight(.semibold)).foregroundStyle(.tertiary)
+            }
+            .font(.app(.subheadline))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Theme.surface, in: .rect(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Theme.border))
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .help(job.message)
+        .accessibilityHint("Opens the job in \(job.name)'s conversations")
+    }
+}
+
+/// The main agent messaging one of the user's agents (§7): after it read
+/// outside content, or passing something along. The message can be edited;
+/// "Allow for this task" lets its next ones to that agent through.
+private struct AgentMessageCard: View {
+    let approval: Approval
+    let message: AgentMessage
+    @Environment(\.chatStore) private var store
+    @Environment(\.agentClient) private var client
+    @State private var draft = CardDraft()
+
+    private var passes: [String] {
+        message.sites.map { "click, type and press keys on \($0)" } + (message.commands ? ["run commands that would ask"] : [])
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label {
+                Text(message.job == nil ? "Give \(message.name) this job?" : "Follow up with \(message.name)?")
+                    .font(.app(.headline))
+            } icon: {
+                Image(systemName: "bubble.left.and.exclamationmark.bubble.right").foregroundStyle(.orange)
+            }
+            Text("The main agent asks").font(.app(.caption).weight(.semibold)).foregroundStyle(.secondary)
+            if draft.editing {
+                DraftField(label: "The message", text: $draft.text)
+            } else {
+                Text(message.message)
+                    .font(.app(.body))
+                    .textSelection(.enabled)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.inset, in: .rect(cornerRadius: 14))
+            }
+            if approval.editable {
+                DraftToggle(draft: $draft, original: message.message)
+            }
+            if !passes.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("And lets \(message.name), for this job only, without asking:")
+                        .font(.app(.subheadline).weight(.semibold))
+                    ForEach(passes, id: \.self) { Text("• \($0)").font(.app(.subheadline)) }
+                }
+            }
+            if approval.tainted {
+                Label(
+                    "The main agent read web pages or other outside content before this. Check the message is what you asked for: it goes to an agent with its own sign-ins.",
+                    systemImage: "exclamationmark.triangle"
+                )
+                .font(.app(.footnote))
+                .foregroundStyle(.orange)
+            }
+            HStack(spacing: 10) {
+                Button { answer(false) } label: { Text("Deny").frame(maxWidth: .infinity) }
+                    .secondaryButton()
+                Button { answer(true) } label: { Text("Approve").frame(maxWidth: .infinity) }
+                    .primaryButton()
+                    .disabled(draft.isBlank)
+            }
+            .controlSize(.large)
+            if let what = approval.forTask {
+                AllowForTask(what: what, disabled: draft.isBlank) { answer(true, forTask: true) }
+            }
+        }
+        .card()
+    }
+
+    private func answer(_ approved: Bool, forTask: Bool = false) {
+        guard let store, let client else { return }
+        let text = approved ? draft.changed(from: message.message) : nil
+        Task { await store.answer(approval, approved: approved, text: text, forTask: forTask, client: client) }
     }
 }
 
@@ -1250,6 +1393,7 @@ private struct PlanRow: View {
                         Text(step.step)
                             .foregroundStyle(step.status == .done ? .secondary : .primary)
                             .strikethrough(step.status == .done, color: .secondary)
+                        if let agent = step.agent { AgentStepLabel(name: agent) }
                         if !step.needs.isEmpty {
                             ChipFlow {
                                 ForEach(Array(step.needs.enumerated()), id: \.offset) { _, need in NeedChip(need: need) }
@@ -1386,6 +1530,7 @@ private struct PlanApprovalCard: View {
                 } else {
                     Text(step.plan.step).foregroundStyle(done ? .secondary : .primary)
                 }
+                if let agent = step.plan.agent { AgentStepLabel(name: agent) }
                 let needs = step.plan.needs
                 if !needs.isEmpty {
                     ChipFlow {
@@ -1679,7 +1824,9 @@ private struct CoveredRow: View {
 
     /// "✓ Under your plan · Mousepad — Add the milk line and save", one line until unfolded.
     private func said(_ line: CoveredAction.Line) -> some View {
-        var words = AttributedString("Under your plan\(line.place.isEmpty ? "" : " · \(line.place)") — ")
+        // An agent's standing allowance, or the plan (docs/project-agents.md §7.3).
+        let under = action.allowance ? "Allowed for \(action.allowedFor.isEmpty ? "this agent" : action.allowedFor)" : "Under your plan"
+        var words = AttributedString("\(under)\(line.place.isEmpty ? "" : " · \(line.place)") — ")
         var what = AttributedString(line.what)
         if line.code { what.font = .app(.footnote, design: .monospaced) }
         words.append(what)

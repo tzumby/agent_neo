@@ -52,6 +52,8 @@ pub fn carries_outside_content(tool: &str) -> bool {
             | "app_zoom"
             // What a checkpoint removed from the conversation: those same pages and output.
             | "look_back"
+            // Another agent's conversations and work (docs/project-agents.md §7.4).
+            | "agent_read"
     )
 }
 
@@ -65,6 +67,8 @@ pub fn label_untrusted(tool: &str, result: String) -> String {
         "command output"
     } else if tool == "look_back" {
         "removed from this conversation"
+    } else if tool == "agent_read" {
+        "another agent's work"
     } else if tool.starts_with("app_") {
         "desktop app"
     } else {

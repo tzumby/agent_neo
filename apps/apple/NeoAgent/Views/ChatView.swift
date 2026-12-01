@@ -177,7 +177,7 @@ struct ChatView: View {
                 Composer(
                     text: Bindable(conversation).draft, busy: conversation.busy, stopping: conversation.stopping,
                     canSend: store.connection == .live, queues: conversations, focus: $composing,
-                    onSend: { send(conversation.draft) }, onStop: stop
+                    agentName: agentName, onSend: { send(conversation.draft) }, onStop: stop
                 ) {
                     DesktopMenu(store: store, client: client, desktopName: desktopName)
                 } trailing: {
@@ -282,7 +282,9 @@ struct ChatView: View {
                     ChatRow(item: item).equatable()
                 }
                 if conversation.busy {
-                    WorkingIndicator(since: conversation.stopping ? nil : conversation.timeline.workingSince)
+                    WorkingIndicator(
+                        since: conversation.stopping ? nil : conversation.timeline.workingSince,
+                        waitingFor: conversation.stopping ? nil : conversation.waitingFor?.name)
                 }
                 let queue = conversation.queue
                 ForEach(Array(queue.enumerated()), id: \.element.id) { index, message in
@@ -419,8 +421,18 @@ struct ChatView: View {
     /// What agentd last said about this conversation.
     private var listing: AgentSession? { store.session(conversation.id) }
 
-    /// The conversation's title.
-    private var title: String { listing?.displayTitle ?? "Conversation" }
+    /// An agent the user made goes by its name (docs/project-agents.md); nil
+    /// for the main agent.
+    private var agentName: String? {
+        store.agent == AgentInfo.main ? nil : store.currentAgent?.name
+    }
+
+    /// The conversation's title: an agent's own conversation, the agent's
+    /// name (renamed since, too).
+    private var title: String {
+        if let agent = store.currentAgent, !agent.isMain, agent.homeSession == conversation.id { return agent.name }
+        return listing?.displayTitle ?? "Conversation"
+    }
 
     private func title(of id: String) -> String? { store.session(id)?.displayTitle }
 
@@ -490,6 +502,10 @@ struct ChatView: View {
     /// Opens the take-over view, for an Action needed card or just to look:
     /// full screen on the iPhone, its own window on the Mac.
     private func openDesktop(for actionID: String?) {
+        // Each agent has its own Chrome, and another's may be in front: this
+        // conversation's comes forward, at the card's tab (an older desktop answers 404).
+        let id = conversation.id
+        Task { try? await client.sessionBrowserFront(id, action: actionID) }
         #if os(iOS)
             takeOver = TakeOverRequest(actionID: actionID)
         #else
@@ -552,6 +568,8 @@ private struct Composer<Leading: View, Trailing: View>: View {
     /// Sending while it works queues the message (an older desktop refuses it).
     let queues: Bool
     var focus: FocusState<Bool>.Binding
+    /// The agent the user made that this chat is with (nil: the main agent).
+    let agentName: String?
     let onSend: () -> Void
     let onStop: () -> Void
     @ViewBuilder let leading: Leading
@@ -564,7 +582,7 @@ private struct Composer<Leading: View, Trailing: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            TextField(busy && queues ? "Queue a message" : "Ask your desktop", text: $text, axis: .vertical)
+            TextField(busy && queues ? "Queue a message" : agentName.map { "Ask \($0)" } ?? "Ask your desktop", text: $text, axis: .vertical)
                 .lineLimit(1...8)
                 .focused(focus)
                 .textFieldStyle(.plain)
@@ -928,10 +946,15 @@ private struct ArchivedBar: View {
 // MARK: - Working
 
 /// Three dots that pulse while the agent works, and how long it has been at
-/// it ("Working · 24 min", from a minute on): all the chat shows of it.
+/// it ("Working · 24 min", from a minute on): all the chat shows of it. While
+/// it waits on one of the user's agents: "Waiting for Research".
 private struct WorkingIndicator: View {
     /// When the running task started (nil while stopping, or unknown).
     let since: Date?
+    /// The agent it waits on (tell_agent's `wait`), by name.
+    var waitingFor: String?
+
+    private var doing: String { waitingFor.map { "Waiting for \($0)" } ?? "Working" }
 
     var body: some View {
         TimelineView(.animation) { context in
@@ -945,14 +968,16 @@ private struct WorkingIndicator: View {
                     }
                 }
                 if let working = ChatTimeline.working(since: since, now: context.date) {
-                    Text("Working · \(working)").font(.app(.footnote)).monospacedDigit()
+                    Text("\(doing) · \(working)").font(.app(.footnote)).monospacedDigit()
+                } else if waitingFor != nil {
+                    Text(doing).font(.app(.footnote))
                 }
             }
         }
         .foregroundStyle(.secondary)
         .padding(.vertical, 6)
         .accessibilityElement()
-        .accessibilityLabel(ChatTimeline.working(since: since).map { "Working for \($0)" } ?? "Working")
+        .accessibilityLabel(ChatTimeline.working(since: since).map { "\(doing) for \($0)" } ?? doing)
     }
 
     /// 0…1 and back, once every 1.2 s.

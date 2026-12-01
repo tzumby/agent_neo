@@ -12,7 +12,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::Value;
 
-/// The first conversation, with everything from before conversations.
+/// The first conversation, with everything from before conversations; also
+/// the main agent's id (docs/project-agents.md), whose home conversation it is.
 pub const MAIN: &str = "main";
 
 #[derive(Clone, Debug, Serialize)]
@@ -60,11 +61,17 @@ pub struct SessionRow {
     pub archived: bool,
     /// When it was deleted; its row stays for its runs' titles.
     pub deleted: Option<i64>,
-    /// Its browser window's tab (not `main`'s, which is the `tab_target` setting).
+    /// Its browser window's tab (not a home conversation's, which is the
+    /// agent's `tab_target` setting).
     pub tab_target: Option<String>,
+    /// The agent it belongs to (`main` for everything from before agents).
+    pub agent: String,
+    /// `main` when the main agent started it (a job, docs/project-agents.md
+    /// §6); None for the user's.
+    pub started_by: Option<String>,
 }
 
-const SESSION_COLUMNS: &str = "id, title, created, updated, archived, deleted, tab_target";
+const SESSION_COLUMNS: &str = "id, title, created, updated, archived, deleted, tab_target, agent, started_by";
 
 fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
     Ok(SessionRow {
@@ -75,6 +82,47 @@ fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         archived: row.get(4)?,
         deleted: row.get(5)?,
         tab_target: row.get(6)?,
+        agent: row.get(7)?,
+        started_by: row.get(8)?,
+    })
+}
+
+/// An agent (`agents` row): the main agent, or one the user created for a
+/// project, with a slot of its own on the desktop (docs/project-agents.md).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AgentRow {
+    pub id: String,
+    pub name: String,
+    pub color: Option<String>,
+    pub purpose: String,
+    /// 1..AGENT_SLOTS: its Chrome and shell user; None for the main agent
+    /// (and once deleted).
+    pub slot: Option<i64>,
+    /// Its first conversation, which can't be deleted.
+    pub home_session: String,
+    /// What it may do without asking (§7.3): `{"sites": [...]}`.
+    pub allowance: Value,
+    /// Unix seconds.
+    pub created: i64,
+    pub deleted: Option<i64>,
+}
+
+const AGENT_COLUMNS: &str = "id, name, color, purpose, slot, home_session, allowance, created, deleted";
+
+fn agent_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRow> {
+    let allowance: String = row.get(6)?;
+    Ok(AgentRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        color: row.get(2)?,
+        purpose: row.get(3)?,
+        slot: row.get(4)?,
+        home_session: row
+            .get::<_, Option<String>>(5)?
+            .unwrap_or_else(|| MAIN.to_string()),
+        allowance: serde_json::from_str(&allowance).unwrap_or_else(|_| serde_json::json!({})),
+        created: row.get(7)?,
+        deleted: row.get(8)?,
     })
 }
 
@@ -123,6 +171,8 @@ pub struct UsageRow {
     pub kind: String,
     pub schedule: Option<i64>,
     pub session: Option<String>,
+    /// The agent whose run it was.
+    pub agent: String,
     pub model: String,
     pub input: i64,
     pub output: i64,
@@ -140,6 +190,9 @@ pub struct EventPage {
     /// The log's newest seq when the page was read.
     pub last_seq: i64,
 }
+
+/// A conversation's latest task: (id, status, request, answer).
+pub type LatestTask = (String, String, String, Option<String>);
 
 #[derive(Clone, Debug, Serialize)]
 pub struct HistoryEntry {
@@ -187,9 +240,11 @@ pub struct Schedule {
     pub auto_approve: bool,
     /// The conversation it belongs to: its runs report there.
     pub session: String,
+    /// The agent whose schedule it is (its conversation's).
+    pub agent: String,
 }
 
-const SCHEDULE_COLUMNS: &str = "id, name, prompt, cron, timezone, next_run, last_run, paused, created, policy_version, created_from, auto_approve, session";
+const SCHEDULE_COLUMNS: &str = "id, name, prompt, cron, timezone, next_run, last_run, paused, created, policy_version, created_from, auto_approve, session, agent";
 
 /// A site the user allowed the shell to reach (access.rs).
 #[derive(Clone, Debug, Serialize)]
@@ -511,9 +566,11 @@ impl Store {
         schedule: Option<i64>,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        // The run is its conversation's agent's (docs/project-agents.md).
         conn.execute(
-            "INSERT INTO runs (id, status, request, by_user, model, policy_version, schedule, acted, session)
-             VALUES (?1, 'running', ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+            "INSERT INTO runs (id, status, request, by_user, model, policy_version, schedule, acted, session, agent)
+             VALUES (?1, 'running', ?2, ?3, ?4, ?5, ?6, 0, ?7,
+               COALESCE((SELECT agent FROM sessions WHERE id = ?7), 'main'))",
             params![id, request, by, model, policy_version, schedule, session],
         )?;
         Ok(())
@@ -676,7 +733,8 @@ impl Store {
                CASE WHEN kind = 'consolidation' THEN 'tidy_up' WHEN schedule IS NULL THEN 'chat' ELSE 'scheduled' END,
                schedule, CASE WHEN kind = 'task' THEN COALESCE(session, 'main') END, model,
                COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), COALESCE(cached_tokens, 0),
-               status NOT IN ('queued', 'skipped') AND (steps > 0 OR COALESCE(cost, 0) > 0 OR kind = 'consolidation')
+               status NOT IN ('queued', 'skipped') AND (steps > 0 OR COALESCE(cost, 0) > 0 OR kind = 'consolidation'),
+               COALESCE(agent, 'main')
              FROM runs WHERE started >= ?1 ORDER BY rowid",
         )?;
         let rows = stmt.query_map(params![from], |row| {
@@ -691,6 +749,7 @@ impl Store {
                 output: row.get(7)?,
                 cached: row.get(8)?,
                 counted: row.get(9)?,
+                agent: row.get(10)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -783,9 +842,10 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         // It belongs to its schedule's conversation, where its report goes.
         Ok(conn.execute(
-            "INSERT INTO runs (id, status, request, by_user, model, policy_version, schedule, acted, due, attempt, session)
+            "INSERT INTO runs (id, status, request, by_user, model, policy_version, schedule, acted, due, attempt, session, agent)
              SELECT ?1, 'queued', ?2, 'schedule', ?3, ?4, ?5, 0, ?6, ?7,
-               COALESCE((SELECT session FROM schedules WHERE id = ?5), 'main')
+               COALESCE((SELECT session FROM schedules WHERE id = ?5), 'main'),
+               COALESCE((SELECT agent FROM schedules WHERE id = ?5), 'main')
              WHERE NOT EXISTS (SELECT 1 FROM runs WHERE schedule = ?5 AND status IN ('queued', 'running'))",
             params![id, request, model, policy_version, schedule, due, attempt],
         )? > 0)
@@ -993,8 +1053,14 @@ impl Store {
         Ok(())
     }
 
+    /// Every agent's schedules.
     pub fn schedules(&self) -> Result<Vec<Schedule>> {
         self.schedules_where("1 = 1 ORDER BY id", params![])
+    }
+
+    /// One agent's schedules.
+    pub fn schedules_of(&self, agent: &str) -> Result<Vec<Schedule>> {
+        self.schedules_where("agent = ?1 ORDER BY id", params![agent])
     }
 
     pub fn schedule(&self, id: i64) -> Result<Option<Schedule>> {
@@ -1049,11 +1115,13 @@ impl Store {
         Ok(conn.execute("DELETE FROM schedules WHERE id = ?1", params![id])? > 0)
     }
 
-    /// The conversation a schedule reports to (the one that set it up).
+    /// The conversation a schedule reports to (the one that set it up), and
+    /// so the agent whose schedule it is.
     pub fn set_schedule_session(&self, id: i64, session: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "UPDATE schedules SET session = ?2 WHERE id = ?1",
+            "UPDATE schedules SET session = ?2,
+               agent = COALESCE((SELECT agent FROM sessions WHERE id = ?2), 'main') WHERE id = ?1",
             params![id, session],
         )?;
         Ok(())
@@ -1061,16 +1129,40 @@ impl Store {
 
     // --- Conversations (sessions) ---------------------------------------------------
 
+    /// A new conversation of the main agent's.
+    #[cfg(test)]
     pub fn create_session(&self, id: &str, title: &str, now: i64) -> Result<SessionRow> {
+        self.create_session_in(MAIN, id, title, now, None)
+    }
+
+    /// A new conversation of `agent`'s; `started_by` is `main` for a job.
+    pub fn create_session_in(
+        &self,
+        agent: &str,
+        id: &str,
+        title: &str,
+        now: i64,
+        started_by: Option<&str>,
+    ) -> Result<SessionRow> {
         let conn = self.conn.lock().unwrap();
         Ok(conn.query_row(
             &format!(
-                "INSERT INTO sessions (id, title, created, updated) VALUES (?1, ?2, ?3, ?3)
-                 RETURNING {SESSION_COLUMNS}"
+                "INSERT INTO sessions (id, title, created, updated, agent, started_by)
+                 VALUES (?1, ?2, ?3, ?3, ?4, ?5) RETURNING {SESSION_COLUMNS}"
             ),
-            params![id, title, now],
+            params![id, title, now, agent, started_by],
             session_row,
         )?)
+    }
+
+    /// The agent a conversation belongs to.
+    pub fn session_agent(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row("SELECT agent FROM sessions WHERE id = ?1", params![id], |row| {
+                row.get(0)
+            })
+            .optional()?)
     }
 
     /// A conversation, deleted ones included.
@@ -1085,15 +1177,21 @@ impl Store {
             .optional()?)
     }
 
-    /// The archived conversations or the others (never deleted ones), most
-    /// recently updated first.
+    /// The main agent's archived conversations or the others.
+    #[cfg(test)]
     pub fn sessions(&self, archived: bool) -> Result<Vec<SessionRow>> {
+        self.sessions_of(MAIN, archived)
+    }
+
+    /// An agent's archived conversations or the others (never deleted
+    /// ones), most recently updated first.
+    pub fn sessions_of(&self, agent: &str, archived: bool) -> Result<Vec<SessionRow>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions WHERE deleted IS NULL AND archived = ?1
+            "SELECT {SESSION_COLUMNS} FROM sessions WHERE deleted IS NULL AND archived = ?1 AND agent = ?2
              ORDER BY updated DESC, created DESC, rowid DESC"
         ))?;
-        let rows = stmt.query_map(params![archived], session_row)?;
+        let rows = stmt.query_map(params![archived, agent], session_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1133,19 +1231,23 @@ impl Store {
         Ok(())
     }
 
-    /// The tabs of every conversation's own window (not `main`'s).
-    pub fn session_tabs(&self) -> Result<Vec<(String, String)>> {
+    /// The tabs of an agent's conversations' own windows (not its home
+    /// conversation's, which is a setting): they're in its Chrome.
+    pub fn session_tabs_of(&self, agent: &str) -> Result<Vec<(String, String)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, tab_target FROM sessions WHERE tab_target IS NOT NULL AND deleted IS NULL AND id <> 'main'",
+            "SELECT s.id, s.tab_target FROM sessions s
+             WHERE s.tab_target IS NOT NULL AND s.deleted IS NULL AND s.agent = ?1
+               AND s.id <> COALESCE((SELECT home_session FROM agents WHERE id = ?1), 'main')",
         )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let rows = stmt.query_map(params![agent], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Deletes a conversation: its history, queued messages and open Action
     /// needed cards go, its row stays (marked deleted) so its runs keep their
-    /// title, and its schedules report to `main` from now on.
+    /// title, and its schedules report to its agent's home conversation from
+    /// now on (`main` for the main agent's).
     pub fn delete_session(&self, id: &str, now: i64) -> Result<()> {
         self.transact(|tx| {
             tx.execute(
@@ -1163,8 +1265,141 @@ impl Store {
                 params![id],
             )?;
             tx.execute(
-                "UPDATE schedules SET session = 'main' WHERE session = ?1",
+                "UPDATE schedules SET session = COALESCE(
+                   (SELECT a.home_session FROM agents a JOIN sessions s ON s.agent = a.id WHERE s.id = ?1),
+                   'main') WHERE session = ?1",
                 params![id],
+            )?;
+            Ok(())
+        })
+    }
+
+    // --- Agents (docs/project-agents.md) ---------------------------------------------
+
+    /// The agents, the main agent first, then by when they were made;
+    /// deleted ones never.
+    pub fn agents(&self) -> Result<Vec<AgentRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {AGENT_COLUMNS} FROM agents WHERE deleted IS NULL
+             ORDER BY id <> 'main', created, rowid"
+        ))?;
+        let rows = stmt.query_map([], agent_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// An agent, deleted ones included.
+    pub fn agent(&self, id: &str) -> Result<Option<AgentRow>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                &format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id = ?1"),
+                params![id],
+                agent_row,
+            )
+            .optional()?)
+    }
+
+    /// Makes an agent in `slot`, with its home conversation (`session`).
+    /// Fails on a name or slot in use (the unique indexes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_agent(
+        &self,
+        id: &str,
+        name: &str,
+        color: &str,
+        purpose: &str,
+        slot: i64,
+        session: &str,
+        now: i64,
+    ) -> Result<AgentRow> {
+        self.transact(|tx| {
+            tx.execute(
+                "INSERT INTO agents (id, name, color, purpose, slot, home_session, created)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, name, color, purpose, slot, session, now],
+            )?;
+            tx.execute(
+                "INSERT INTO sessions (id, title, created, updated, agent) VALUES (?1, ?2, ?3, ?3, ?4)",
+                params![session, name, now, id],
+            )?;
+            Ok(tx.query_row(
+                &format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id = ?1"),
+                params![id],
+                agent_row,
+            )?)
+        })
+    }
+
+    /// Renames, recolours, rewrites the purpose of, or sets what an agent
+    /// may do without asking (None leaves a field as it is).
+    pub fn update_agent(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        color: Option<&str>,
+        purpose: Option<&str>,
+        allowance: Option<&Value>,
+    ) -> Result<Option<AgentRow>> {
+        let allowance = allowance.map(Value::to_string);
+        self.transact(|tx| {
+            tx.execute(
+                "UPDATE agents SET name = COALESCE(?2, name), color = COALESCE(?3, color),
+                   purpose = COALESCE(?4, purpose), allowance = COALESCE(?5, allowance)
+                 WHERE id = ?1 AND deleted IS NULL",
+                params![id, name, color, purpose, allowance],
+            )?;
+            Ok(tx
+                .query_row(
+                    &format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id = ?1 AND deleted IS NULL"),
+                    params![id],
+                    agent_row,
+                )
+                .optional()?)
+        })
+    }
+
+    /// Deletes an agent and what's its: its conversations (as a deleted
+    /// conversation's: history, queued messages and cards; the rows stay),
+    /// its memory and schedules and its keys' names (the files are
+    /// secrets.rs's). Its runs and events stay, for the audit log and usage,
+    /// and its row too, marked deleted, without its slot.
+    pub fn delete_agent(&self, id: &str, now: i64) -> Result<()> {
+        self.transact(|tx| {
+            tx.execute(
+                "UPDATE agents SET deleted = ?2, slot = NULL WHERE id = ?1 AND id <> 'main'",
+                params![id, now],
+            )?;
+            tx.execute(
+                "UPDATE sessions SET deleted = ?2, tab_target = NULL WHERE agent = ?1 AND deleted IS NULL",
+                params![id, now],
+            )?;
+            let runs = "SELECT id FROM runs WHERE agent = ?1";
+            tx.execute(&format!("DELETE FROM pending WHERE run IN ({runs})"), params![id])?;
+            tx.execute(
+                "DELETE FROM history WHERE session IN (SELECT id FROM sessions WHERE agent = ?1)",
+                params![id],
+            )?;
+            tx.execute(
+                "DELETE FROM chat_queue WHERE session IN (SELECT id FROM sessions WHERE agent = ?1)",
+                params![id],
+            )?;
+            tx.execute(&format!("DELETE FROM task_archive WHERE run IN ({runs})"), params![id])?;
+            tx.execute(
+                "DELETE FROM memory_events WHERE memory_id IN (SELECT id FROM memory WHERE agent = ?1)",
+                params![id],
+            )?;
+            tx.execute("DELETE FROM memory WHERE agent = ?1", params![id])?;
+            tx.execute("DELETE FROM schedules WHERE agent = ?1", params![id])?;
+            tx.execute(
+                "UPDATE runs SET status = 'cancelled' WHERE agent = ?1 AND status IN ('queued', 'running', 'waiting')",
+                params![id],
+            )?;
+            tx.execute("DELETE FROM keys WHERE agent = ?1", params![id])?;
+            tx.execute("DELETE FROM effects WHERE kind = 'consolidate' AND key = ?1", params![id])?;
+            tx.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                params![format!("tab_target:{id}")],
             )?;
             Ok(())
         })
@@ -1290,42 +1525,64 @@ impl Store {
 
     // --- Saved keys (names and labels; the values are files) -----------------------
 
-    /// Records a key saved or replaced; a replacement keeps its first date.
-    pub fn save_secret(&self, name: &str, label: &str) -> Result<SecretInfo> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            &format!(
-                "INSERT INTO secrets (name, label) VALUES (?1, ?2)
-                 ON CONFLICT(name) DO UPDATE SET label = excluded.label, updated = {NOW}"
-            ),
-            params![name, label],
-        )?;
-        Ok(conn.query_row(
-            "SELECT name, label, created, updated, last_used FROM secrets WHERE name = ?1",
-            params![name],
-            secret_row,
-        )?)
+    /// Records an agent's key saved or replaced; a replacement keeps its
+    /// first date. (`keys` since agents: two agents may each have a key of
+    /// the same name. The main agent's are also in `secrets`, for an older
+    /// agentd.)
+    pub fn save_secret(&self, agent: &str, name: &str, label: &str) -> Result<SecretInfo> {
+        self.transact(|tx| {
+            tx.execute(
+                &format!(
+                    "INSERT INTO keys (agent, name, label, created, updated) VALUES (?1, ?2, ?3, {NOW}, {NOW})
+                     ON CONFLICT(agent, name) DO UPDATE SET label = excluded.label, updated = {NOW}"
+                ),
+                params![agent, name, label],
+            )?;
+            if agent == MAIN {
+                tx.execute(
+                    &format!(
+                        "INSERT INTO secrets (name, label) VALUES (?1, ?2)
+                         ON CONFLICT(name) DO UPDATE SET label = excluded.label, updated = {NOW}"
+                    ),
+                    params![name, label],
+                )?;
+            }
+            Ok(tx.query_row(
+                "SELECT name, label, created, updated, last_used FROM keys WHERE agent = ?1 AND name = ?2",
+                params![agent, name],
+                secret_row,
+            )?)
+        })
     }
 
-    pub fn secrets(&self) -> Result<Vec<SecretInfo>> {
+    /// An agent's keys.
+    pub fn secrets(&self, agent: &str) -> Result<Vec<SecretInfo>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt =
-            conn.prepare("SELECT name, label, created, updated, last_used FROM secrets ORDER BY name")?;
-        let rows = stmt.query_map([], secret_row)?;
+        let mut stmt = conn.prepare(
+            "SELECT name, label, created, updated, last_used FROM keys WHERE agent = ?1 ORDER BY name",
+        )?;
+        let rows = stmt.query_map(params![agent], secret_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn delete_secret(&self, name: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        Ok(conn.execute("DELETE FROM secrets WHERE name = ?1", params![name])? > 0)
+    pub fn delete_secret(&self, agent: &str, name: &str) -> Result<bool> {
+        self.transact(|tx| {
+            if agent == MAIN {
+                tx.execute("DELETE FROM secrets WHERE name = ?1", params![name])?;
+            }
+            Ok(tx.execute(
+                "DELETE FROM keys WHERE agent = ?1 AND name = ?2",
+                params![agent, name],
+            )? > 0)
+        })
     }
 
-    pub fn secrets_used(&self, names: &[String]) -> Result<()> {
+    pub fn secrets_used(&self, agent: &str, names: &[String]) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         for name in names {
             conn.execute(
-                &format!("UPDATE secrets SET last_used = {NOW} WHERE name = ?1"),
-                params![name],
+                &format!("UPDATE keys SET last_used = {NOW} WHERE agent = ?1 AND name = ?2"),
+                params![agent, name],
             )?;
         }
         Ok(())
@@ -1461,11 +1718,76 @@ impl Store {
         checkpoint: &str,
         policy_version: &str,
     ) -> Result<()> {
+        self.park_as("approval", id, run, card, checkpoint, policy_version)
+    }
+
+    /// Parks a run on another agent's job (`tell_agent`'s `wait`,
+    /// docs/project-agents.md §6): no card for the user; it resumes when the
+    /// job's task ends (agent.rs `wake_waits`).
+    pub fn park_wait(
+        &self,
+        id: &str,
+        run: &str,
+        card: &Value,
+        checkpoint: &str,
+        policy_version: &str,
+    ) -> Result<()> {
+        self.park_as("wait", id, run, card, checkpoint, policy_version)
+    }
+
+    fn park_as(
+        &self,
+        kind: &str,
+        id: &str,
+        run: &str,
+        card: &Value,
+        checkpoint: &str,
+        policy_version: &str,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO pending (id, kind, run, card, checkpoint, policy_version)
-             VALUES (?1, 'approval', ?2, ?3, ?4, ?5)",
-            params![id, run, card.to_string(), checkpoint, policy_version],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, kind, run, card.to_string(), checkpoint, policy_version],
+        )?;
+        Ok(())
+    }
+
+    /// Every task waiting on another agent's job: (its wait, its
+    /// conversation), oldest first.
+    pub fn waits(&self) -> Result<Vec<(Pending, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.run, p.card, p.checkpoint, p.created, p.policy_version, COALESCE(r.session, 'main')
+             FROM pending p LEFT JOIN runs r ON r.id = p.run
+             WHERE p.kind = 'wait' ORDER BY p.created, p.rowid",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((pending_row(r)?, r.get(6)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The conversations whose task waits on another agent's job.
+    pub fn waited_sessions(&self) -> Result<HashSet<String>> {
+        Ok(self.waits()?.into_iter().map(|(_, session)| session).collect())
+    }
+
+    /// The wait a conversation's task is parked on, if any.
+    pub fn wait_in(&self, session: &str) -> Result<Option<Pending>> {
+        Ok(self
+            .waits()?
+            .into_iter()
+            .find(|(_, of)| of == session)
+            .map(|(wait, _)| wait))
+    }
+
+    /// A queued job message started as `task`: the wait on it follows that
+    /// task from now on.
+    pub fn set_wait_task(&self, queued: &str, task: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE pending SET card = json_set(card, '$.job_task', ?2)
+             WHERE kind = 'wait' AND json_valid(card) AND json_extract(card, '$.queued') = ?1",
+            params![queued, task],
         )?;
         Ok(())
     }
@@ -1491,9 +1813,10 @@ impl Store {
             .collect())
     }
 
-    /// Whether a conversation waits on a card.
+    /// Whether a conversation's task waits: on a card, or on another
+    /// agent's job. Either way it holds the conversation's queue.
     pub fn waiting_in(&self, session: &str) -> Result<bool> {
-        Ok(self.parked_in(session)?.is_some())
+        Ok(self.parked_in(session)?.is_some() || self.wait_in(session)?.is_some())
     }
 
     /// The latest card a conversation's parked task waits on.
@@ -1593,6 +1916,30 @@ impl Store {
         Ok(())
     }
 
+    /// How a task stands: (status, answer); None for an unknown one.
+    pub fn run_end(&self, id: &str) -> Result<Option<(String, Option<String>)>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row("SELECT status, answer FROM runs WHERE id = ?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?)
+    }
+
+    /// A conversation's latest task: (id, status, request, answer).
+    pub fn latest_task_in(&self, session: &str) -> Result<Option<LatestTask>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT id, status, request, answer FROM runs
+                 WHERE kind = 'task' AND session = ?1 AND status NOT IN ('queued', 'skipped')
+                 ORDER BY rowid DESC LIMIT 1",
+                [session],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?)
+    }
+
     /// The latest task (not a consolidation): (id, status, conversation).
     pub fn latest_task(&self) -> Result<Option<(String, String, String)>> {
         let conn = self.conn.lock().unwrap();
@@ -1606,9 +1953,33 @@ impl Store {
             .optional()?)
     }
 
-    /// The number of memories eligible for recall.
+    /// The number of the main agent's memories eligible for recall.
     pub fn memory_counts(&self) -> Result<i64> {
-        self.read(crate::memory::active_count)
+        self.read(|conn| crate::memory::active_count(conn, MAIN))
+    }
+
+    /// Every open card, newest first: (pending row, its kind, its
+    /// conversation), approvals and Action needed cards, every agent's (a
+    /// wait on a job isn't a card).
+    pub fn pending_list(&self) -> Result<Vec<(Pending, String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.run, p.card, p.checkpoint, p.created, p.policy_version, p.kind,
+               COALESCE(r.session, 'main')
+             FROM pending p LEFT JOIN runs r ON r.id = p.run
+             WHERE p.kind IN ('approval', 'action')
+             ORDER BY p.created DESC, p.rowid DESC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((pending_row(r)?, r.get(6)?, r.get(7)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every agent's name, deleted ones included (the usage figures).
+    pub fn agent_names(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, name FROM agents")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The parked approval with this ID.
@@ -2034,6 +2405,7 @@ fn schedule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
         created_from: row.get(10)?,
         auto_approve: row.get(11)?,
         session: row.get(12)?,
+        agent: row.get(13)?,
     })
 }
 
@@ -2126,7 +2498,7 @@ fn migrate(conn: &Connection) -> Result<()> {
 }
 
 /// The schema version this agentd migrates to.
-const LATEST_VERSION: i64 = 13;
+const LATEST_VERSION: i64 = 14;
 
 /// Migrates up to `target` (tests build older databases with it).
 fn migrate_to(conn: &Connection, target: i64) -> Result<()> {
@@ -2279,6 +2651,18 @@ fn migrate_to(conn: &Connection, target: i64) -> Result<()> {
              PRAGMA user_version = 13; COMMIT;",
         )?;
     }
+    if version < 14 && target >= 14 {
+        // Agents (docs/project-agents.md): the `agents` table, with the main
+        // agent's row; who started a conversation (a job); and keys by
+        // agent, the main agent's copied from `secrets`.
+        conn.execute_batch(&format!(
+            "BEGIN; {MIGRATION_14}
+             INSERT OR IGNORE INTO agents (id, name, home_session, created)
+               VALUES ('main', 'Main', 'main', {now});
+             PRAGMA user_version = 14; COMMIT;",
+            now = unix_now()
+        ))?;
+    }
     // A queued resume's window came after 0.16.0's first builds made
     // `chat_queue`: their databases get it too.
     if target >= 9 && conn.prepare("SELECT tab_target FROM chat_queue LIMIT 0").is_err() {
@@ -2286,6 +2670,26 @@ fn migrate_to(conn: &Connection, target: i64) -> Result<()> {
     }
     Ok(())
 }
+
+/// Agents (docs/project-agents.md §9.1). Additive: an older agentd sees every
+/// conversation as the main agent's.
+const MIGRATION_14: &str = "
+    CREATE TABLE IF NOT EXISTS agents (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, color TEXT, purpose TEXT NOT NULL DEFAULT '',
+      slot INTEGER, home_session TEXT, allowance TEXT NOT NULL DEFAULT '{}',
+      created INTEGER NOT NULL, deleted INTEGER);
+    CREATE UNIQUE INDEX IF NOT EXISTS agents_by_name ON agents (lower(name)) WHERE deleted IS NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS agents_by_slot ON agents (slot) WHERE deleted IS NULL AND slot IS NOT NULL;
+    ALTER TABLE sessions ADD COLUMN started_by TEXT;
+    CREATE INDEX IF NOT EXISTS sessions_by_agent ON sessions (agent, deleted, archived);
+    CREATE TABLE IF NOT EXISTS keys (
+      agent TEXT NOT NULL, name TEXT NOT NULL, label TEXT NOT NULL,
+      created TEXT NOT NULL, updated TEXT NOT NULL, last_used TEXT,
+      PRIMARY KEY (agent, name));
+    INSERT OR IGNORE INTO keys (agent, name, label, created, updated, last_used)
+      SELECT 'main', name, label, created, updated, last_used FROM secrets;
+    CREATE INDEX IF NOT EXISTS runs_by_agent ON runs (agent, status);
+";
 
 /// Telemetry's tables (telemetry.rs): numbers and names only, never content.
 fn migration_10() -> String {
@@ -2453,6 +2857,8 @@ const MIGRATION_2: &str = "
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::store::MAIN;
     use serde_json::json;
 
     #[test]
@@ -2614,19 +3020,21 @@ mod tests {
     #[test]
     fn saved_keys_keep_their_first_date_and_record_use() {
         let store = Store::open(Path::new(":memory:")).unwrap();
-        let first = store.save_secret("GITHUB_TOKEN", "GitHub token").unwrap();
+        let first = store.save_secret(MAIN, "GITHUB_TOKEN", "GitHub token").unwrap();
         assert_eq!(first.last_used, None);
-        let replaced = store.save_secret("GITHUB_TOKEN", "GitHub token (acme)").unwrap();
+        let replaced = store
+            .save_secret(MAIN, "GITHUB_TOKEN", "GitHub token (acme)")
+            .unwrap();
         assert_eq!(
             (replaced.label.as_str(), &replaced.created),
             ("GitHub token (acme)", &first.created)
         );
-        store.secrets_used(&["GITHUB_TOKEN".into()]).unwrap();
-        let listed = store.secrets().unwrap();
+        store.secrets_used(MAIN, &["GITHUB_TOKEN".into()]).unwrap();
+        let listed = store.secrets(MAIN).unwrap();
         assert_eq!(listed.len(), 1);
         assert!(listed[0].last_used.is_some());
-        assert!(store.delete_secret("GITHUB_TOKEN").unwrap());
-        assert!(!store.delete_secret("GITHUB_TOKEN").unwrap());
+        assert!(store.delete_secret(MAIN, "GITHUB_TOKEN").unwrap());
+        assert!(!store.delete_secret(MAIN, "GITHUB_TOKEN").unwrap());
     }
 
     /// agentd 0.14.0's database (schema version 1), opened by this version.
@@ -3185,6 +3593,81 @@ mod tests {
 
     /// agentd 0.15's database (schema version 8) with a chat, a parked card,
     /// a scheduled run and the event log's kinds, opened by this version.
+    #[test]
+    fn a_v13_database_gets_agents_and_keeps_its_keys_and_conversations() {
+        let dir = std::env::temp_dir().join(format!("agentd-v13-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agentd.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(include_str!("../testdata/agentd-v1.sql"))
+                .unwrap();
+            migrate_to(&conn, 13).unwrap();
+            conn.execute_batch(
+                "INSERT INTO secrets (name, label) VALUES ('GITHUB_TOKEN', 'GitHub token');
+                 INSERT INTO sessions (id, title, created, updated) VALUES ('c1', 'Trip', 1, 1);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let version: i64 = store
+            .read(|conn| Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(version, LATEST_VERSION);
+        // The main agent is a row, with `main` its home conversation.
+        let agents = store.agents().unwrap();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(
+            (agents[0].id.as_str(), agents[0].home_session.as_str()),
+            (MAIN, MAIN)
+        );
+        // Its keys and conversations are the main agent's.
+        assert_eq!(store.secrets(MAIN).unwrap()[0].label, "GitHub token");
+        assert!(
+            store
+                .sessions_of(MAIN, false)
+                .unwrap()
+                .iter()
+                .any(|s| s.id == "c1")
+        );
+        // An agent: its own keys of the same name, its own conversations.
+        store
+            .create_agent("0a1b2c3d4e5f", "Research", "teal", "", 1, "h1", 2)
+            .unwrap();
+        store
+            .save_secret("0a1b2c3d4e5f", "GITHUB_TOKEN", "GitHub (research)")
+            .unwrap();
+        assert_eq!(store.secrets(MAIN).unwrap()[0].label, "GitHub token");
+        assert_eq!(store.sessions_of("0a1b2c3d4e5f", false).unwrap()[0].id, "h1");
+        assert!(
+            store
+                .create_agent("0a1b2c3d4e60", "research", "red", "", 2, "h2", 3)
+                .is_err(),
+            "names are unique"
+        );
+        assert!(
+            store
+                .create_agent("0a1b2c3d4e61", "Books", "red", "", 1, "h3", 3)
+                .is_err(),
+            "so are slots"
+        );
+        // An older agentd still writes the main agent's keys where it reads them.
+        let legacy: String = store
+            .read(|conn| {
+                Ok(
+                    conn.query_row("SELECT label FROM secrets WHERE name = 'GITHUB_TOKEN'", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!(legacy, "GitHub token");
+        // Running the migration again changes nothing.
+        drop(store);
+        assert_eq!(Store::open(&path).unwrap().agents().unwrap().len(), 2);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn migrates_a_v8_database_and_an_older_agentd_still_writes_to_it() {
         let dir = std::env::temp_dir().join(format!("agentd-v8-{}", uuid::Uuid::new_v4().simple()));

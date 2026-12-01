@@ -23,3 +23,7 @@ common_zram_size_mb: 4096
 # firewall lets in, so your phone and laptop connect directly when they're on
 # the same LAN.
 tailnet_proxy_port: 41641
+
+# Room for 5 agents of the user's (docs/project-agents.md): with 16 GB, a
+# Chrome and a shell user each.
+agentd_agent_slots: 5

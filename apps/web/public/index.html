@@ -33,12 +33,16 @@
           <span id="desk-stage">Connecting…</span>
         </div>
       </div>
+      <!-- Agents the person made, one per project (docs/project-agents.md): main.js draws them. -->
+      <nav class="agents" id="agents" aria-label="Agents" hidden></nav>
       <nav class="nav" aria-label="Pages">
+        <a href="#/needs" data-view="needs" id="nav-needs" hidden>Needs you <span class="badge" id="nav-needs-badge" hidden></span></a>
         <a href="#/chat" data-view="chat" id="nav-chat">Chat <span class="badge" id="nav-chat-badge" hidden>Needs you</span></a>
         <a href="#/chats" data-view="chats" id="nav-chats" hidden>Conversations <span class="badge" id="nav-chats-badge" hidden>Needs you</span></a>
         <a href="#/desktop" data-view="desktop">Desktop</a>
         <a href="#/schedules" data-view="schedules">Schedules</a>
         <a href="#/keys" data-view="keys">Keys and tokens</a>
+        <a href="#/agent" data-view="agent" id="nav-agent" hidden>About this agent</a>
         <a href="#/settings" data-view="settings">Settings</a>
       </nav>
       <div class="side-foot">
@@ -131,6 +135,15 @@
         <div class="page-column"><div class="page-body"></div></div>
       </section>
       <section class="view page" id="view-usage" aria-label="Usage" hidden>
+        <div class="page-column"><div class="page-body"></div></div>
+      </section>
+      <section class="view page" id="view-agent" aria-label="Agent" hidden>
+        <div class="page-column"><div class="page-body"></div></div>
+      </section>
+      <section class="view page" id="view-new-agent" aria-label="New agent" hidden>
+        <div class="page-column"><div class="page-body"></div></div>
+      </section>
+      <section class="view page" id="view-needs" aria-label="Needs you" hidden>
         <div class="page-column"><div class="page-body"></div></div>
       </section>
     </div>

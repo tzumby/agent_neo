@@ -1,0 +1,42 @@
+# {{ ansible_managed }}
+# An agent's own Chrome (docs/project-agents.md): neo-chrome@N for slot N,
+# with a profile of its own (its sign-ins and cookies) and DevTools on
+# chrome_debug_port + N, set in its drop-in. As chrome.service otherwise:
+# keep the two in step. The privileged helper enables and starts a slot's
+# Chrome when an agent takes the slot (slot-up), and stops it and removes
+# its profile when the agent is deleted (slot-wipe).
+# Chrome runs as the agent user with its sandbox on. Never add --no-sandbox,
+# and don't add NoNewPrivileges= (it breaks the setuid sandbox fallback).
+[Unit]
+Description=Google Chrome for agent slot %i on {{ desktop_display }}
+Wants=xfce.service
+BindsTo=neo-agent-browser-guard.service
+After=xfce.service neo-agent-browser-guard.service
+StartLimitIntervalSec=0
+# Only a slot this desktop has: its drop-in gives the port.
+AssertPathExists=/etc/systemd/system/neo-chrome@%i.service.d/10-slot.conf
+
+[Service]
+User={{ desktop_user }}
+WorkingDirectory={{ desktop_home }}
+Environment=DISPLAY={{ desktop_display }} XAUTHORITY={{ desktop_xauthority }} HOME={{ desktop_home }} XDG_RUNTIME_DIR=/run/user/{{ desktop_user_info.uid }}
+{% if desktop_apps | bool %}
+# The session's bus, off the accessibility bus (see chrome.service).
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{{ desktop_user_info.uid }}/bus AT_SPI_BUS_ADDRESS=unix:path=/nonexistent/at-spi-bus
+{% endif %}
+ExecStartPre={{ desktop_libexec_dir }}/wait-for-display
+ExecStart=/usr/bin/google-chrome \
+  --user-data-dir={{ desktop_home }}/chrome-profiles/%i \
+  --no-first-run \
+  --no-default-browser-check \
+  --start-maximized \
+  --password-store=basic \
+  --hide-crash-restore-bubble \
+  --remote-debugging-address=127.0.0.1 \
+  --remote-debugging-port=${NEO_CHROME_PORT} {{ chrome_start_url }}
+# Restart if the user (or agent) closes the window.
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

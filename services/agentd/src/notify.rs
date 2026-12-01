@@ -366,18 +366,34 @@ impl Agent {
         Ok(queued)
     }
 
-    /// Sends a task's notice: about its conversation, titled with the
-    /// conversation's title first when it isn't `main`.
+    /// Sends a task's notice: about its conversation, titled with its
+    /// agent's name first when it isn't the main agent's
+    /// (docs/project-agents.md), and the conversation's title when it isn't
+    /// its agent's home conversation (`main` for the main agent).
     fn notify_quietly(&self, mut notice: Notice) {
         let task = notice.data["task"].as_str().unwrap_or(&notice.tag).to_string();
         notice.session = self.session_of(&task);
-        if let Some(session) = notice.session.as_deref().filter(|s| *s != MAIN)
-            && let Some(row) = self.store.session(session).ok().flatten()
-            && !row.title.is_empty()
-        {
-            // Redacted before it's cut to size, so no part of a key is left.
-            let title = self.secrets.redact(&row.title);
-            notice.title = clip(&format!("{title}: {}", notice.title), TITLE_CHARS);
+        if let Some(session) = notice.session.clone() {
+            let agent = self.session_agent(&session);
+            let mut prefix = Vec::new();
+            if agent != MAIN
+                && let Some(row) = self.store.agent(&agent).ok().flatten()
+            {
+                prefix.push(row.name);
+            }
+            if session != self.home_session(&agent)
+                && let Some(row) = self.store.session(&session).ok().flatten()
+                && !row.title.is_empty()
+            {
+                // Redacted before it's cut to size, so no part of a key is left.
+                prefix.push(self.secrets.redact(&row.title).into_owned());
+            }
+            if !prefix.is_empty() {
+                notice.title = clip(&format!("{}: {}", prefix.join(" · "), notice.title), TITLE_CHARS);
+            }
+            if let Some(data) = notice.data.as_object_mut() {
+                data.insert("agent".into(), json!(agent));
+            }
         }
         if let Err(err) = self.notify(&notice, None) {
             tracing::warn!(%err, "couldn't queue a notification");
@@ -573,6 +589,8 @@ fn apns_message(p: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::store::MAIN;
 
     use crate::webpush::tests::{d, decrypt};
     use axum::Router;
@@ -685,7 +703,7 @@ mod tests {
         let (agent, dir) = crate::agent::test_agent();
         agent
             .secrets
-            .put("GITHUB_TOKEN", "ghp_abcdefghijklmnopqrstuvwxyz0123456789")
+            .put(MAIN, "GITHUB_TOKEN", "ghp_abcdefghijklmnopqrstuvwxyz0123456789")
             .unwrap();
         agent
             .subscribe_push(&format!("{base}/push/gone"), P256DH, AUTH, "Old phone")
@@ -897,6 +915,58 @@ mod tests {
         assert_eq!(p["title"], "Needs your OK");
         assert!(p.get("category").is_none());
         assert_eq!(p["data"]["approval"], "a9");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_agents_card_says_which_agent_and_which_conversation() {
+        let (agent, dir) = crate::agent::test_agent_with_apns();
+        agent
+            .register_device("a1b2c3d4", "dev.neoagent.app.x", "sandbox", "iPhone 17")
+            .ok()
+            .unwrap();
+        agent
+            .store
+            .create_agent("0a1b2c3d4e5f", "Research", "teal", "", 1, "h1", 1)
+            .unwrap();
+        agent
+            .store
+            .create_session_in("0a1b2c3d4e5f", "c2", "Pricing page", 2, None)
+            .unwrap();
+        for (session, task) in [("h1", "t1"), ("c2", "t2"), (MAIN, "t3")] {
+            agent
+                .store
+                .start_run_in(session, task, "do it", None, "m", "v1", None)
+                .unwrap();
+            agent.notify_card(
+                task,
+                &json!({"kind": "shell", "id": task, "summary": "Clear the build"}),
+            );
+        }
+        let titles: Vec<(String, String)> = agent
+            .store
+            .due_effects(i64::MAX, 50)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "apns")
+            .map(|e| {
+                (
+                    e.payload["title"].as_str().unwrap().to_string(),
+                    e.payload["data"]["agent"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                ("Research: Needs your OK".to_string(), "0a1b2c3d4e5f".to_string()),
+                (
+                    "Research · Pricing page: Needs your OK".to_string(),
+                    "0a1b2c3d4e5f".to_string()
+                ),
+                ("Needs your OK".to_string(), MAIN.to_string()),
+            ]
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

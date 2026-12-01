@@ -314,10 +314,20 @@ public struct PlanEdit: Encodable, Sendable, Equatable {
     public var keys: [String]?
     public var commands: [String]?
     public var install: String?
+    /// A step for one of the user's agents (docs/project-agents.md): kept as
+    /// agentd sent it, so an edit keeps its site and commands that agent's.
+    public var agent: String?
+    public var agentID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case step, status, site, app, shell, keys, commands, install, agent
+        case agentID = "agent_id"
+    }
 
     public init(
         step: String, status: String? = nil, site: String? = nil, app: String? = nil, shell: Bool? = nil,
-        keys: [String]? = nil, commands: [String]? = nil, install: String? = nil
+        keys: [String]? = nil, commands: [String]? = nil, install: String? = nil, agent: String? = nil,
+        agentID: String? = nil
     ) {
         self.step = step
         self.status = status
@@ -327,6 +337,8 @@ public struct PlanEdit: Encodable, Sendable, Equatable {
         self.keys = keys
         self.commands = commands
         self.install = install
+        self.agent = agent
+        self.agentID = agentID
     }
 }
 
@@ -400,6 +412,9 @@ public enum AgentError: LocalizedError, Equatable {
 public struct AgentClient: Sendable {
     public let baseURL: URL
     let session: URLSession
+    /// The agent the user made whose conversations, memory, schedules and
+    /// keys this client reaches (`scoped(to:)`); nil: the main agent's.
+    public internal(set) var agent: String?
 
     public init(host: String, session: URLSession) {
         self.init(baseURL: URL(string: "https://\(host)")!, session: session)
@@ -574,7 +589,7 @@ public struct AgentClient: Sendable {
     /// What the agent remembers across conversations.
     public func memories() async throws -> [AgentMemory] {
         struct Reply: Decodable { let memories: [AgentMemory] }
-        let reply: Reply = try await get("/api/v1/memory")
+        let reply: Reply = try await get("/api/v1/memory", query: agentQuery)
         return reply.memories
     }
 
@@ -594,7 +609,7 @@ public struct AgentClient: Sendable {
         var items = [URLQueryItem(name: "status", value: statuses.joined(separator: ","))]
         if !kinds.isEmpty { items.append(URLQueryItem(name: "kind", value: kinds.joined(separator: ","))) }
         if let query, !query.isEmpty { items.append(URLQueryItem(name: "q", value: query)) }
-        let url = baseURL.appending(path: "/api/v1/memory").appending(queryItems: items)
+        let url = baseURL.appending(path: "/api/v1/memory").adding(items + agentQuery)
         let (data, response) = try await session.data(from: url)
         try Self.check(response, data)
         return try JSONDecoder().decode(Reply.self, from: data).memories
@@ -642,7 +657,7 @@ public struct AgentClient: Sendable {
     /// ones as Markdown (to read).
     public func exportMemory(markdown: Bool) async throws -> Data {
         let url = baseURL.appending(path: "/api/v1/memory/export")
-            .appending(queryItems: [URLQueryItem(name: "format", value: markdown ? "markdown" : "json")])
+            .adding([URLQueryItem(name: "format", value: markdown ? "markdown" : "json")] + agentQuery)
         let (data, response) = try await session.data(from: url)
         try Self.check(response, data)
         return data
@@ -651,7 +666,7 @@ public struct AgentClient: Sendable {
     /// Memory v2: imports a JSON export (or a list of `{text, kind}`); it all
     /// waits for approval.
     public func importMemory(_ json: Data) async throws -> MemoryImport {
-        var request = URLRequest(url: baseURL.appending(path: "/api/v1/memory/import"))
+        var request = URLRequest(url: baseURL.appending(path: "/api/v1/memory/import").adding(agentQuery))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = json
@@ -672,12 +687,12 @@ public struct AgentClient: Sendable {
 
     /// Memory v2: tidy up now rather than 10 minutes after the last task.
     public func consolidateNow() async throws {
-        let _: Ignored = try await post("/api/v1/memory/consolidate", body: [String: String]())
+        try await perform("POST", "/api/v1/memory/consolidate", query: agentQuery, body: [String: String]())
     }
 
     public func schedules() async throws -> [AgentSchedule] {
         struct Reply: Decodable { let schedules: [AgentSchedule] }
-        let reply: Reply = try await get("/api/v1/schedules")
+        let reply: Reply = try await get("/api/v1/schedules", query: agentQuery)
         return reply.schedules
     }
 
@@ -692,7 +707,7 @@ public struct AgentClient: Sendable {
 
     public func secrets() async throws -> [AgentSecret] {
         struct Reply: Decodable { let secrets: [AgentSecret] }
-        let reply: Reply = try await get("/api/v1/secrets")
+        let reply: Reply = try await get("/api/v1/secrets", query: agentQuery)
         return reply.secrets
     }
 
@@ -704,12 +719,15 @@ public struct AgentClient: Sendable {
             let label: String?
             let approval: String?
         }
-        return try await send(
-            "PUT", "/api/v1/secrets/\(name)", body: Body(value: value, label: label, approval: approval))
+        // A key a card asked for is that card's agent's, whatever the scope says.
+        return try JSONDecoder().decode(
+            SavedSecret.self,
+            from: await perform(
+                "PUT", "/api/v1/secrets/\(name)", query: agentQuery, body: Body(value: value, label: label, approval: approval)))
     }
 
     public func deleteSecret(name: String) async throws {
-        let _: [String: Bool] = try await send("DELETE", "/api/v1/secrets/\(name)", body: [String: String]())
+        try await perform("DELETE", "/api/v1/secrets/\(name)", query: agentQuery, body: [String: String]())
     }
 
     /// Saves a provider's key, pasted in the app (agentd 0.20.0), once the
@@ -728,8 +746,8 @@ public struct AgentClient: Sendable {
 
     // MARK: Plumbing
 
-    func get<T: Decodable>(_ path: String) async throws -> T {
-        let (data, response) = try await session.data(from: baseURL.appending(path: path))
+    func get<T: Decodable>(_ path: String, query: [URLQueryItem] = []) async throws -> T {
+        let (data, response) = try await session.data(from: baseURL.appending(path: path).adding(query))
         try Self.check(response, data)
         return try JSONDecoder().decode(T.self, from: data)
     }
@@ -744,8 +762,10 @@ public struct AgentClient: Sendable {
 
     /// A request whose answer may have no body (204).
     @discardableResult
-    func perform(_ method: String, _ path: String, body: (any Encodable)? = nil) async throws -> Data {
-        var request = URLRequest(url: baseURL.appending(path: path))
+    func perform(_ method: String, _ path: String, query: [URLQueryItem] = [], body: (any Encodable)? = nil)
+        async throws -> Data
+    {
+        var request = URLRequest(url: baseURL.appending(path: path).adding(query))
         request.httpMethod = method
         if let body {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -764,5 +784,12 @@ public struct AgentClient: Sendable {
             let message = (try? JSONDecoder().decode(Problem.self, from: data))?.error
             throw AgentError.http(http.statusCode, message ?? String(decoding: data, as: UTF8.self))
         }
+    }
+}
+
+extension URL {
+    /// The URL with these query items, or as it is with none (no bare "?").
+    func adding(_ items: [URLQueryItem]) -> URL {
+        items.isEmpty ? self : appending(queryItems: items)
     }
 }

@@ -127,6 +127,47 @@ a { color: inherit; }
 .side-foot a:hover { color: var(--side-text); }
 .scrim { display: none; }
 
+/* Agents the person made (docs/project-agents.md): one per project, each in
+   its colour. agents.js has the names; [data-color] gives each its own. */
+[data-color="main"] { --agent: #93a9b2; }
+[data-color="red"] { --agent: #d64545; }
+[data-color="orange"] { --agent: #e8762b; }
+[data-color="amber"] { --agent: #d99a0b; }
+[data-color="yellow"] { --agent: #c9b200; }
+[data-color="lime"] { --agent: #7fae1f; }
+[data-color="green"] { --agent: #2f9e5b; }
+[data-color="teal"] { --agent: #1f9e93; }
+[data-color="cyan"] { --agent: #1a9cc4; }
+[data-color="blue"] { --agent: #3b6fd8; }
+[data-color="indigo"] { --agent: #5a55d6; }
+[data-color="purple"] { --agent: #8b4fd0; }
+[data-color="pink"] { --agent: #d24f93; }
+.agent-dot { flex: none; width: 0.7rem; height: 0.7rem; border-radius: 50%; background: var(--agent); }
+.agents { display: flex; flex-direction: column; gap: 0.15rem; }
+.agents-head { margin: 0 0 0.2rem; padding: 0 0.7rem; font-size: 0.74rem; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--side-muted); }
+.agents-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.15rem; }
+.agent-link, .agent-new {
+  display: flex; align-items: center; gap: 0.6rem;
+  padding: 0.45rem 0.7rem; border-radius: 0.55rem;
+  color: var(--side-muted); text-decoration: none; font-weight: 500;
+}
+.agent-link:hover, .agent-new:hover { background: var(--side-hover); color: var(--side-text); }
+.agent-link[aria-current] { background: var(--side-hover); color: var(--side-text); box-shadow: inset 3px 0 0 var(--agent); }
+.agent-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-badge { flex: none; font-size: 0.7rem; font-weight: 600; border-radius: 999px; padding: 0.02rem 0.45rem; color: var(--side-muted); border: 1px solid var(--side-hover); }
+.agent-badge.is-needs { color: var(--side); background: var(--signal); border-color: transparent; }
+.agent-working { flex: none; width: 0.85rem; height: 0.85rem; opacity: 1; border-color: var(--side-hover); border-top-color: var(--side-text); animation: spin 0.8s linear infinite; }
+.agent-new { font-size: 0.9rem; }
+.agent-new .icon { width: 0.9rem; height: 0.9rem; }
+.agent-lede { display: flex; align-items: center; gap: 0.55rem; }
+.swatches { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+.swatch { position: relative; width: 1.7rem; height: 1.7rem; border-radius: 50%; background: var(--agent); cursor: pointer; }
+.swatch input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
+.swatch:has(input:checked) { outline: 2px solid var(--ink); outline-offset: 2px; }
+.swatch:has(input:focus-visible) { outline: 2px solid var(--signal); outline-offset: 2px; }
+.button-danger { color: var(--problem); border-color: var(--problem); background: transparent; }
+.button-danger:not(:disabled):hover { background: var(--problem); color: var(--surface); }
+
 .top { display: none; align-items: center; gap: 0.5rem; padding: 0.6rem 0.75rem; border-bottom: 1px solid var(--rule); }
 .top h1 { margin: 0; font-size: 1rem; font-weight: 650; font-stretch: 108%; }
 .top-stage { margin-left: auto; font-size: 0.8rem; font-weight: 600; border-radius: 999px; padding: 0.15rem 0.6rem; background: var(--signal-wash); color: var(--signal-text); }
@@ -579,3 +620,13 @@ kbd { font: 600 0.85em var(--mono); border: 1px solid var(--slate); border-radiu
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
   .splash span, .working span { opacity: 0.6; }
 }
+.agent-text { margin: 0; max-width: 40rem; }
+/* The main agent's jobs (docs/project-agents.md). */
+.from-main { margin: 0 0 0.25rem; font-size: 0.78rem; font-weight: 600; color: var(--slate); text-align: right; }
+.row-from-main .bubble { background: var(--inset); border: 1px dashed var(--rule); color: var(--ink); }
+.job-row { display: flex; align-items: center; gap: 0.6rem; padding: 0.55rem 0.8rem; border: 1px solid var(--rule); border-radius: 0.7rem; color: var(--ink); text-decoration: none; background: var(--surface); }
+.job-row:hover { border-color: var(--slate); }
+.job-line { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-open { color: var(--slate); }
+.plan-agent { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.8rem; font-weight: 600; color: var(--slate); }
+.plan-agent .icon { width: 0.9rem; height: 0.9rem; }

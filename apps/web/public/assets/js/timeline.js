@@ -14,6 +14,9 @@ export const KINDS = [
   "message", "image", "task.started", "task.paused", "task.resumed", "task.stopping", "task.finished",
   "approval.requested", "approval.resolved", "approval.plan", "action_needed", "action.resolved", "secret.saved",
   "plan", "message.queued", "message.unqueued",
+  // A job the main agent gave one of the person's agents (docs/project-agents.md),
+  // and the end of one it waited on.
+  "agent.job", "agent.waited",
 ];
 
 const PLAN_STATUSES = ["pending", "in_progress", "done"];
@@ -152,11 +155,31 @@ export function withoutNeed(step, index) {
  */
 export function planCovers(covers, steps) {
   const left = { sites: new Set(), apps: new Set(), shells: new Set(), keys: new Set(), commands: new Set(), installs: new Set() };
-  for (const step of steps) for (const need of stepNeeds(step)) left[`${need.kind}s`].add(need.value);
+  // A step for an agent: its needs are that agent's, not the main agent's.
+  const theirs = new Map();
+  for (const step of steps) {
+    if (step.agent) {
+      if (!step.agent_id) continue;
+      const pass = theirs.get(step.agent_id) || { sites: new Set(), shell: false };
+      if (step.site) pass.sites.add(step.site);
+      pass.shell ||= step.shell === true;
+      theirs.set(step.agent_id, pass);
+      continue;
+    }
+    for (const need of stepNeeds(step)) left[`${need.kind}s`].add(need.value);
+  }
   const keep = (key) => (covers[key] || []).filter((value) => left[key].has(value));
+  const agents = Object.entries(covers.agents && typeof covers.agents === "object" ? covers.agents : {})
+    .filter(([id]) => theirs.has(id))
+    .map(([id, pass]) => ({
+      name: str(pass?.name) || "an agent",
+      sites: (Array.isArray(pass?.sites) ? pass.sites : []).filter((site) => theirs.get(id).sites.has(site)),
+      shell: pass?.shell === true && theirs.get(id).shell,
+    }));
   return {
     sites: keep("sites"), apps: keep("apps"), shell: covers.shell === true && left.shells.size > 0,
     keys: keep("keys"), commands: keep("commands"), installs: keep("installs"),
+    ...(agents.length ? { agents } : {}),
   };
 }
 
@@ -174,6 +197,12 @@ export function planPhrases(covered, domains = {}) {
     { lead: "commands using your key ", items: covered.keys, code: true },
     { lead: "running ", items: covered.commands, code: true },
     { lead: "installing ", items: covered.installs },
+    // Messages to the person's agents, after outside content, and what goes with them.
+    ...(covered.agents || []).map((agent) => ({
+      lead: `messaging ${agent.name}`, items: [], on: true,
+      also: [...agent.sites.map((host) => `click, type and press keys on ${site(host)}`),
+        agent.shell ? "run commands that would ask" : null].filter(Boolean),
+    })),
   ].filter((phrase) => phrase.items.length || phrase.on);
 }
 
@@ -222,6 +251,8 @@ export function coveredWords(item) {
     where = a.app;
     what ||= a.target ? clickTarget(a.role, a.target)
       : a.steps.length ? `${a.steps.length} ${a.steps.length === 1 ? "step" : "steps"}` : a.window || "Input";
+  } else if (item.agentMsg) {
+    what = `Message ${item.agentMsg.name}`;
   } else if (item.kind === "install") {
     // Its summary, if any, would be the store's: the name says it.
     what = `Install ${item.install.app || item.install.name || "an app"}`;
@@ -232,6 +263,7 @@ export function coveredWords(item) {
   }
   const more = b ? b.text !== null || Boolean(b.key) || Boolean(item.summary && b.target)
     : a ? a.steps.length > 0 || Boolean(a.window) || a.text !== null
+    : item.agentMsg ? Boolean(item.agentMsg.message)
     : item.kind === "install" ? Boolean(item.install.app && item.install.name)
     : item.command !== "" && item.command !== what;
   return { where, what, code, more };
@@ -257,6 +289,8 @@ export class Timeline {
     this.unqueued = new Set();
     // The running chat task, and when it started (for "Working · 24 min").
     this.running = null;
+    // The agent it waits on (tell_agent's wait): {name, job}; it stays busy.
+    this.waitingFor = null;
     for (const event of events) this.apply(event);
   }
 
@@ -279,7 +313,8 @@ export class Timeline {
             if (task) this.reportIndex.set(task, this.items.length);
             this.items.push({ type: "report", id: event.seq, task, schedule, instructions: text, ts: event.ts, answer: null });
           } else {
-            this.items.push({ type: "user", id: event.seq, text, task });
+            // A job's message is the main agent's, not the person's.
+            this.items.push({ type: "user", id: event.seq, text, task, fromMain: d.from === "main" });
           }
         } else {
           const quiet = d.quiet === true && isOneLine(text);
@@ -298,14 +333,23 @@ export class Timeline {
       case "task.started":
         this.busy = true;
         this.stopping = false;
+        this.waitingFor = null;
         this.running = { task: d.task ?? null, since: event.ts ?? null };
         break;
-      case "task.paused": // parked on a card: the desktop is free meanwhile
-        this.busy = false;
+      case "task.paused":
         this.stopping = false;
+        if (d.wait) {
+          // Waiting for one of the person's agents to finish a job: still
+          // working, as far as the chat goes, and Stop gives the wait up.
+          this.busy = true;
+          this.waitingFor = { name: str(d.to_name) || "an agent", job: str(d.job) };
+        } else {
+          this.busy = false; // parked on a card: the desktop is free meanwhile
+        }
         break;
       case "task.resumed":
         this.busy = true;
+        this.waitingFor = null;
         // Its start is on an older page: count from here.
         if (!this.running || this.running.task !== (d.task ?? null)) this.running = { task: d.task ?? null, since: event.ts ?? null };
         break;
@@ -316,6 +360,7 @@ export class Timeline {
         this.busy = false;
         this.stopping = false;
         this.running = null;
+        this.waitingFor = null;
         if (d.task != null) this.update(this.planIndex, d.task, { finished: true });
         break;
       case "plan": {
@@ -334,7 +379,7 @@ export class Timeline {
         const id = str(d.id);
         const card = {
           type: "approval", id, seq: event.seq, state: "pending",
-          kind: ["secret", "schedule", "browser", "app", "install", "access", "stuck", "plan"].includes(d.kind) ? d.kind : "shell",
+          kind: ["secret", "schedule", "browser", "app", "install", "access", "stuck", "plan", "agent"].includes(d.kind) ? d.kind : "shell",
           command: str(d.command), reason: str(d.reason), summary: d.summary || null, tainted: d.tainted === true,
           editable: d.editable === true,
           // "Allow for this task": what approving with it would also let
@@ -379,6 +424,10 @@ export class Timeline {
               commands: list("commands"), installs: list("installs"),
             },
           };
+        } else if (card.kind === "agent") {
+          // The main agent messaging one of the person's agents, after outside
+          // content or passing something along: the person decides.
+          card.agentMsg = agentMessage(d);
         } else if (card.kind === "install") {
           // An app from a store (the Snap Store), installed on the desktop as
           // root. All but `why` is the store's, its summary included.
@@ -407,11 +456,30 @@ export class Timeline {
         const item = {
           type: "covered", id: event.seq, task: d.task ?? null, approval: str(d.approval), by: str(d.by),
           kind: str(c.kind), summary: str(c.summary), command: str(c.command), browser: null, app: null, install: null,
+          // An agent's standing allowance let it through, not a plan (docs/project-agents.md §7.3).
+          allowance: d.allowance === true, allowedFor: str(d.allowed_for),
         };
         if (item.kind === "browser") item.browser = browserAction(c);
         else if (item.kind === "app") item.app = appAction(c);
         else if (item.kind === "install") item.install = { name: str(c.name), app: str(c.app) };
+        else if (item.kind === "agent") item.agentMsg = agentMessage(c);
         this.items.push(item);
+        break;
+      }
+      case "agent.job": {
+        // The main agent gave one of the person's agents a job: a row that
+        // opens it (its answer stays there).
+        this.items.push({
+          type: "job", id: event.seq, task: d.task ?? null, to: str(d.to), name: str(d.to_name) || "an agent",
+          job: str(d.job), message: str(d.message), queued: d.queued === true, pass: str(d.pass),
+          wait: d.wait === true, ended: null,
+        });
+        break;
+      }
+      case "agent.waited": {
+        // The job the task waited on ended (or the person stopped waiting).
+        const item = this.items.findLast((i) => i.type === "job" && i.job === str(d.job) && i.task === (d.task ?? null));
+        if (item) item.ended = str(d.status) || "done";
         break;
       }
       case "action_needed": {
@@ -531,6 +599,15 @@ export class Timeline {
   }
 }
 
+/** An `agent` card's message, to whom, and what it passes along. */
+function agentMessage(d) {
+  const sites = Array.isArray(d.pass?.sites) ? d.pass.sites.filter((s) => typeof s === "string" && s) : [];
+  return {
+    to: str(d.to), name: str(d.to_name) || "an agent", message: str(d.message), job: str(d.job) || null,
+    pass: { sites, commands: d.pass?.commands === true },
+  };
+}
+
 /** A row's stable key in the chat. */
 export function rowKey(item) {
   switch (item.type) {
@@ -565,6 +642,10 @@ function planSteps(items) {
     const commands = Array.isArray(i.commands) ? i.commands.filter((c) => typeof c === "string" && c) : [];
     if (commands.length) step.commands = commands;
     if (str(i.install)) step.install = i.install;
+    // A step for one of the person's agents (docs/project-agents.md): its site
+    // and commands are that agent's. Kept as agentd sent it, so an edit keeps it.
+    if (str(i.agent)) step.agent = i.agent;
+    if (str(i.agent_id)) step.agent_id = i.agent_id;
     return step;
   });
 }
@@ -606,4 +687,12 @@ function appStep(s) {
     button: str(s.button),
     points: Array.isArray(s.path) ? s.path.map(point).filter(Boolean) : [point(s)].filter(Boolean),
   };
+}
+
+/** Where a job stands, after its agent's name in its row, when there's something to say. */
+export function jobState(item) {
+  if (item.ended === "given_up") return " (stopped waiting)";
+  if (item.ended) return "";
+  if (item.queued) return " (waiting its turn)";
+  return "";
 }

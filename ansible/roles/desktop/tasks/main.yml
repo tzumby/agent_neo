@@ -274,3 +274,99 @@
     state: started
     daemon_reload: true
   loop: "{{ desktop_units }}"
+
+# --- Agents' Chromes (docs/project-agents.md) --------------------------------
+# A Chrome per agent the user makes, each with a profile of its own: slot N's
+# is neo-chrome@N, DevTools on chrome_debug_port + N. The privileged helper
+# starts one when an agent takes its slot; here they're only made possible.
+
+- name: Check the number of agent slots
+  ansible.builtin.assert:
+    that: (agentd_agent_slots | default(0) | int) in range(0, 10)
+    fail_msg: agentd_agent_slots is 0 to 9.
+    quiet: true
+
+- name: Read which slots the agents use
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -I
+      - -c
+      - |
+        import json, pathlib, sqlite3, sys
+        path = pathlib.Path("/var/lib/agentd/agentd.db")
+        rows = []
+        if path.exists():
+            db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agents'").fetchone():
+                rows = db.execute("SELECT name, slot FROM agents WHERE deleted IS NULL AND slot IS NOT NULL").fetchall()
+        print(json.dumps(rows))
+  register: desktop_agent_slots_used
+  changed_when: false
+  check_mode: false
+
+- name: Keep every slot an agent uses
+  ansible.builtin.assert:
+    that: desktop_agents_beyond | length == 0
+    fail_msg: >-
+      agentd_agent_slots is {{ agentd_agent_slots | default(0) }}, but these agents use a slot above it:
+      {{ desktop_agents_beyond | map('first') | join(', ') }}. Delete them in the app first, or keep the slots.
+    quiet: true
+  vars:
+    desktop_agents_beyond: "{{ desktop_agent_slots_used.stdout | from_json | selectattr('1', 'gt', agentd_agent_slots | default(0) | int) | list }}"
+
+- name: Create the folder for the agents' Chrome profiles
+  ansible.builtin.file:
+    path: "{{ desktop_home }}/chrome-profiles"
+    state: directory
+    owner: "{{ desktop_user }}"
+    group: "{{ desktop_user }}"
+    mode: "0700"
+
+- name: Install the agents' Chrome unit
+  ansible.builtin.template:
+    src: neo-chrome@.service.j2
+    dest: /etc/systemd/system/neo-chrome@.service
+    mode: "0644"
+  notify: Restart the agents' Chromes
+
+- name: Create each slot's settings folder
+  ansible.builtin.file:
+    path: /etc/systemd/system/neo-chrome@{{ item }}.service.d
+    state: directory
+    mode: "0755"
+  loop: "{{ range(1, (agentd_agent_slots | default(0) | int) + 1) | list }}"
+
+- name: Give each slot's Chrome its DevTools port
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/neo-chrome@{{ item }}.service.d/10-slot.conf
+    content: |
+      # Managed by Ansible (desktop role): agent slot {{ item }}'s DevTools port.
+      [Service]
+      Environment=NEO_CHROME_PORT={{ (chrome_debug_port | int) + item }}
+    mode: "0644"
+  loop: "{{ range(1, (agentd_agent_slots | default(0) | int) + 1) | list }}"
+  notify: Restart the agents' Chromes
+
+# No agent uses them (checked above).
+- name: Stop the Chromes of slots this desktop no longer has
+  ansible.builtin.shell: |
+    set -eu
+    stopped=
+    for slot in {{ range((agentd_agent_slots | default(0) | int) + 1, 10) | join(' ') }}; do
+      unit="neo-chrome@$slot.service"
+      if systemctl is-enabled --quiet "$unit" 2>/dev/null || systemctl is-active --quiet "$unit"; then
+        systemctl disable --now "$unit"
+        stopped="$stopped $slot"
+      fi
+    done
+    echo "stopped:$stopped"
+  register: desktop_slots_stopped
+  changed_when: desktop_slots_stopped.stdout != 'stopped:'
+  when: (agentd_agent_slots | default(0) | int) < 9
+
+- name: Remove the settings of slots this desktop no longer has
+  ansible.builtin.file:
+    path: /etc/systemd/system/neo-chrome@{{ item }}.service.d
+    state: absent
+  loop: "{{ range((agentd_agent_slots | default(0) | int) + 1, 10) | list }}"

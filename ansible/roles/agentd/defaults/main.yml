@@ -9,6 +9,15 @@ agentd_desktop_user: agent
 agentd_shell_user: worker
 agentd_shell_home: /home/worker
 agentd_workdir: /home/worker/work
+# Agents the user makes in the app (docs/project-agents.md): how many this
+# desktop has room for, each a Chrome of its own (neo-chrome@N) and a shell
+# user of its own (worker1, worker2, ...). Set in group_vars (0 on AWS, 5 at
+# home); at most 9.
+agentd_agent_slots: 0
+agentd_slot_user_prefix: worker
+agentd_slot_users: "{{ range(1, (agentd_agent_slots | int) + 1) | map('string') | map('regex_replace', '^', agentd_slot_user_prefix) | list }}"
+# The desktop user's home (the task reads it from the system).
+agentd_desktop_home: /home/agent
 agentd_shell_memory_max: 2G
 agentd_shell_tasks_max: "512"
 agentd_shell_cpu_quota: 200%

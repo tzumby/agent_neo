@@ -35,6 +35,15 @@ def load(path: Path, name: str):
     return module
 
 
+class TaskFileTests(unittest.TestCase):
+    def test_no_task_uses_ansible_managed(self):
+        # Ansible defines it for the template module only: in a copy task's
+        # content it fails the play (agent slots' drop-ins, 2026-11-30).
+        for path in sorted(ANSIBLE.glob("roles/*/tasks/*.yml")) + sorted(ANSIBLE.glob("roles/*/handlers/*.yml")) \
+                + sorted(ANSIBLE.glob("playbooks/*.yml")):
+            self.assertNotIn("ansible_managed", path.read_text(), path.relative_to(ANSIBLE))
+
+
 class FirewallTests(unittest.TestCase):
     GUARD = ANSIBLE / "roles" / "agentd" / "templates" / "guard.nft.j2"
     BROWSER = ANSIBLE / "roles" / "desktop" / "templates" / "browser-guard.nft.j2"
@@ -58,6 +67,26 @@ class FirewallTests(unittest.TestCase):
             chain = rules.split("chain public_only {", 1)[1].split("}\n", 1)[0]
             self.assertIn("meta nfproto ipv6 counter reject", chain)
             self.assertLess(chain.index("192.168.0.0/16"), chain.index("nfproto"))
+
+    def test_every_shell_user_reaches_only_the_proxy(self):
+        # No agent slots: worker's uid alone, as before.
+        alone = render(self.GUARD, **self.GUARD_VARS)
+        self.assertIn("    meta skuid 1001 counter reject\n", alone)
+        self.assertNotIn("skuid {", alone)
+        self.assertEqual(alone, render(self.GUARD, **self.GUARD_VARS, agentd_slot_uids=[]))
+        # With slots (docs/project-agents.md): every rule that names worker
+        # names each slot's user too.
+        rules = render(self.GUARD, **self.GUARD_VARS, agentd_slot_uids=[1003, 1004])
+        shell_rules = [line for line in rules.splitlines() if "skuid 1001" in line or "skuid {" in line]
+        self.assertEqual(len(shell_rules), 6)
+        for line in shell_rules:
+            self.assertIn("meta skuid { 1001, 1003, 1004 } ", line)
+        self.assertIn("    meta skuid { 1001, 1003, 1004 } counter reject\n", rules)
+        if shutil.which("nft"):
+            with tempfile.NamedTemporaryFile("w", suffix=".nft") as f:
+                f.write(rules.replace('socket cgroupv2 level 1 "neodirect.slice" ', ""))
+                f.flush()
+                subprocess.run(["nft", "-c", "-f", f.name], check=True)
 
     def test_home_inbound_rules(self):
         template = ANSIBLE / "roles" / "home" / "templates" / "home-input.nft.j2"

@@ -498,6 +498,8 @@ mod tests {
     use crate::agent::{Park, test_agent};
     use crate::browser::Browser;
     use crate::desktop::{GuiTarget, Image};
+    #[allow(unused_imports)]
+    use crate::store::MAIN;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::sync::watch;
@@ -714,7 +716,10 @@ mod tests {
             json!({"action": "key", "key": "CTRL+S", "window": "*notes.txt - Mousepad"})
         );
         // A saved key's value is never typed.
-        agent.secrets.put("API_TOKEN", "tok_live_123456789").unwrap();
+        agent
+            .secrets
+            .put(MAIN, "API_TOKEN", "tok_live_123456789")
+            .unwrap();
         let leaky = json!({"window": "w1", "summary": "Paste the token", "steps": [
             {"type": "type", "ref": "r7", "text": "token: tok_live_123456789"}]});
         let refused = agent.app_tool("t1", "app_act", &leaky, None, None).await.unwrap();

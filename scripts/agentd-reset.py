@@ -5,7 +5,7 @@
 # ///
 """Wipes a desktop's agent and browser, for testing from a clean slate.
 
-  scripts/agentd-reset.py i-0123456789abcdef0 [--files] [--keep-copy] [--dry-run]
+  scripts/agentd-reset.py i-0123456789abcdef0 [--files] [--agents] [--keep-copy] [--dry-run]
   scripts/agentd-reset.py i-0123456789abcdef0 --restore
   scripts/agentd-reset.py admin@192.168.1.50 --name neo-agent-home   (a home desktop, over SSH)
 
@@ -18,6 +18,11 @@ Over SSM (or SSH for a home desktop), with agentd and Chrome stopped, it deletes
   storage, IndexedDB), history, tabs and cache; and the Downloads folder.
 Then Chrome and agentd start again, empty. --files also empties the shell
 user's work folder (/home/worker/work).
+
+The agents you made (docs/project-agents.md) are in that database, so they go
+too, with their slots: each one's Chrome is stopped and its profile (its
+sign-ins) removed, and its Linux user's home emptied, as deleting it in the
+app does. With any agents on the desktop, it asks for --agents first.
 
 Kept: Chrome's policy, agentd's config, the desktop.
 
@@ -52,7 +57,31 @@ WORK = "/home/worker/work"
 ARCHIVE = "/var/lib/agentd-reset"
 # What agentd keeps (agent.rs: Agent::new; main.rs). Anything else is left alone.
 KNOWN = ["agentd.db", "agentd.db-wal", "agentd.db-shm", "images", "secrets"]
+# The privileged helper (roles/agentd): its table of agents' slots and where
+# their Chrome profiles are, as Ansible rendered them for this desktop.
+HELPER = "/usr/local/libexec/neo-agent-privileged"
 action, files = sys.argv[1], "--files" in sys.argv
+
+def helper_slots():
+    try:
+        text = open(HELPER).read()
+    except OSError:
+        return {}, None
+    table = re.search(r"^SLOTS = \{(.*?)^\}", text, re.S | re.M)
+    slots = {int(n): user for n, user in re.findall(r'^\s+(\d+): "([a-z][a-z0-9_-]*)",', table.group(1), re.M)} if table else {}
+    profiles = re.search(r'^CHROME_PROFILES = "([^"]+)"', text, re.M)
+    return slots, profiles.group(1) if profiles else None
+
+SLOTS, SLOT_PROFILES = helper_slots()
+
+def slot_unit(slot):
+    return f"neo-chrome@{slot}.service"
+
+def slot_profile(slot):
+    return os.path.join(SLOT_PROFILES, str(slot)) if SLOT_PROFILES else None
+
+def slot_home(slot):
+    return f"/home/{SLOTS[slot]}"
 
 def unit(prop, name="chrome"):
     return subprocess.run(
@@ -140,6 +169,13 @@ def counts():
         ),
         "copies": sorted(os.listdir(ARCHIVE)) if os.path.isdir(ARCHIVE) else [],
         "chrome": CHROME is not None,
+        # The agents you made, and what their slots hold (an agentd from
+        # before agents has no such table: none).
+        "agents": count(db, "SELECT COUNT(*) FROM agents WHERE id != 'main' AND deleted IS NULL") or 0,
+        "slots": len(SLOTS),
+        "slot_profiles": sum(os.path.isdir(slot_profile(n) or "") for n in SLOTS),
+        "slot_profile_mb": sum(size_mb(slot_profile(n)) for n in SLOTS if os.path.isdir(slot_profile(n) or "")),
+        "slot_files": sum(files_under(slot_home(n)) for n in SLOTS),
     }
     if CHROME:
         profile = CHROME["profile"]
@@ -170,6 +206,36 @@ def browser_paths():
 
 def work_paths(wanted):
     return [os.path.join(WORK, name) for name in os.listdir(WORK)] if wanted and os.path.isdir(WORK) else []
+
+def slot_paths():
+    # What --keep-copy moves aside for each slot: its Chrome profile, and
+    # what's in its user's home.
+    paths = []
+    for n in SLOTS:
+        profile, home = slot_profile(n), slot_home(n)
+        if profile and os.path.lexists(profile):
+            paths.append(profile)
+        if os.path.isdir(home):
+            paths += [os.path.join(home, name) for name in os.listdir(home)]
+    return paths
+
+def stop_slots():
+    for n in SLOTS:
+        subprocess.run(["systemctl", "disable", "--now", slot_unit(n)], check=False, capture_output=True)
+        # Whatever still runs as its user (a command cut off).
+        subprocess.run(["pkill", "-KILL", "-u", SLOTS[n]], check=False)
+
+def wipe_slots():
+    # As deleting an agent in the app does (the helper's slot-wipe): its
+    # Chrome stopped, its profile removed, its home emptied and made again.
+    for n in SLOTS:
+        subprocess.run([HELPER, "slot-wipe"], input=str(n), text=True, check=True, capture_output=True)
+
+def start_restored_slots():
+    # A restored agent's Chrome runs again (its unit, at every boot too).
+    for n in SLOTS:
+        if os.path.isdir(slot_profile(n) or ""):
+            subprocess.run(["systemctl", "enable", "--now", slot_unit(n)], check=False, capture_output=True)
 
 def remove(path):
     if os.path.isdir(path) and not os.path.islink(path):
@@ -210,13 +276,14 @@ if action != "survey":
         subprocess.run(["systemctl", "stop", "agentd"], check=True)
         if CHROME:
             subprocess.run(["systemctl", "stop", "chrome"], check=True)
+        stop_slots()
         try:
             if action == "restore":
                 source = os.path.join(ARCHIVE, out["before"]["copies"][-1])
                 with open(os.path.join(source, "manifest.json")) as f:
                     manifest = json.load(f)
                 had_work = any(original.startswith(WORK + "/") for _, original, _, _ in manifest)
-                for path in state_paths() + browser_paths() + work_paths(had_work):
+                for path in state_paths() + browser_paths() + work_paths(had_work) + slot_paths():
                     remove(path)
                 for name, original, uid, gid in manifest:
                     if os.path.lexists(original):
@@ -225,6 +292,7 @@ if action != "survey":
                     shutil.move(os.path.join(source, name), original)
                     chown_tree(original, uid, gid)
                 shutil.rmtree(source)
+                start_restored_slots()
                 out["restored"] = os.path.basename(source)
             elif action == "keep-copy":
                 os.makedirs(ARCHIVE, mode=0o700, exist_ok=True)
@@ -232,7 +300,7 @@ if action != "survey":
                 dest = os.path.join(ARCHIVE, time.strftime("%Y%m%dT%H%M%S"))
                 os.makedirs(dest, mode=0o700)
                 manifest = []
-                for path in state_paths() + browser_paths() + work_paths(files):
+                for path in state_paths() + browser_paths() + work_paths(files) + slot_paths():
                     name = f"{len(manifest):03d}-{os.path.basename(path)}"
                     st = os.lstat(path)
                     shutil.move(path, os.path.join(dest, name))
@@ -244,12 +312,14 @@ if action != "survey":
             else:
                 for path in state_paths() + browser_paths() + work_paths(files):
                     remove(path)
+                wipe_slots()
         finally:
             if CHROME:
                 subprocess.run(["systemctl", "start", "chrome"], check=False)
             subprocess.run(["systemctl", "start", "agentd"], check=False)
         out["status"] = wait_until_up()
         out["chrome_running"] = bool(CHROME) and unit("ActiveState") == "active"
+        out["slot_chromes"] = sum(unit("ActiveState", slot_unit(n)) == "active" for n in SLOTS)
         out["after"] = counts()
 print("RESET_JSON:" + json.dumps(out))
 """
@@ -325,6 +395,14 @@ def describe(c: dict, files: bool) -> list[str]:
         lines.append(f"Downloads: {count(c['downloads'], 'file', 'files')}")
     if files and c["work_files"]:
         lines.append(f"the work folder: {count(c['work_files'], 'file', 'files')}")
+    if c.get("agents"):
+        lines.append(f"{count(c['agents'], 'agent', 'agents')} you made: conversations, memories, schedules "
+                     "and keys")
+    if c.get("slot_profiles"):
+        lines.append(f"the agents' Chrome profiles ({c['slot_profiles']} of them, {c['slot_profile_mb']:,} MB): "
+                     "every sign-in, site data, history and cache")
+    if c.get("slot_files"):
+        lines.append(f"the agents' own files: {count(c['slot_files'], 'file', 'files')}")
     return lines
 
 
@@ -333,6 +411,9 @@ def main():
     parser.add_argument("instance", help="the EC2 desktop's instance id, or user@host for a home desktop")
     parser.add_argument("--name", help="the desktop's name to confirm with (default: its TailnetName tag, or the host)")
     parser.add_argument("--files", action="store_true", help="also empty /home/worker/work")
+    parser.add_argument("--agents", action="store_true",
+                        help="go ahead though the desktop has agents you made: they go too, with their Chromes' "
+                             "sign-ins and their files")
     parser.add_argument("--keep-copy", action="store_true", help="move it all aside instead of deleting it")
     parser.add_argument("--restore", action="store_true", help="put the newest copy back")
     parser.add_argument("--dry-run", action="store_true", help="only show what would go")
@@ -371,6 +452,9 @@ def main():
         return
     if running:
         sys.exit("\nA task is running: wait for it, or stop it in the app, then run this again.")
+    if before.get("agents") and not args.agents and not args.restore:
+        sys.exit(f"\nThis desktop has {count(before['agents'], 'agent', 'agents')} you made: the reset removes them too, "
+                 "with their Chromes' sign-ins and files. Run it again with --agents (make agentd-reset AGENTS=1).")
     if input(f"\nType the desktop's name ({name}) to go ahead: ").strip() != name:
         sys.exit("Nothing changed.")
 
@@ -384,6 +468,8 @@ def main():
         print(f"Moved aside to {done['copy']} (make agentd-reset RESTORE=1 puts it back).")
     if before["chrome"] and not done["chrome_running"]:
         print("Chrome didn't start again: check it in the viewer (make viewer).")
+    if args.restore and after.get("slot_profiles") and done.get("slot_chromes", 0) < after["slot_profiles"]:
+        print("Not every agent's Chrome started again: check them in the viewer (make viewer).")
     if not up:
         sys.exit("agentd didn't come back up: check it with make agentd-logs.")
     print(

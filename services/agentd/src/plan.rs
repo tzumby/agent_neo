@@ -8,6 +8,8 @@
 //! approved, its needs are the task's grant, and the actions they cover go
 //! ahead without their own cards (docs/architecture.md §6.11).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -51,6 +53,14 @@ pub struct Item {
     /// A Snap Store app it installs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install: Option<String>,
+    /// An agent the user made that this step gives a job (its name;
+    /// docs/project-agents.md §7.2): the step's site and commands are then
+    /// that agent's, what the main agent may pass along to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// That agent's id: agentd fills it in from the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
 }
 
 /// What steps need the user's OK for, or what a task was granted.
@@ -71,6 +81,85 @@ pub struct Needs {
     pub commands: Vec<String>,
     #[serde(default)]
     pub installs: Vec<String>,
+    /// Agents the user made (docs/project-agents.md §7.2), by id: that the
+    /// main agent may message one after outside content, and what it may
+    /// pass along to it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<String, Pass>,
+}
+
+/// What the main agent passes along to an agent with a message (§7.2): sites
+/// its job may click, type and press keys on, and whether its commands that
+/// would ask may run. The job's grant, for that task only.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Pass {
+    /// The agent's name, for the words on a card (the map's key is its id).
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub sites: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shell: bool,
+}
+
+impl Pass {
+    /// From a card's or a call's `pass`: `{"sites": [...], "commands": bool}`.
+    pub fn of(value: &Value, name: &str) -> Self {
+        let mut sites: Vec<String> = Vec::new();
+        for site in value["sites"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if let Ok(host) = access::check_host(site)
+                && !sites.contains(&host)
+            {
+                sites.push(host);
+            }
+        }
+        Self {
+            name: name.to_string(),
+            sites,
+            shell: value["commands"] == true || value["shell"] == true,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sites.is_empty() && !self.shell
+    }
+
+    /// Whether `granted` lets all of this through (sites as a plan's grant
+    /// covers them).
+    pub fn within(&self, granted: &Self) -> bool {
+        let sites = Needs {
+            sites: granted.sites.clone(),
+            ..Needs::default()
+        };
+        self.sites.iter().all(|site| sites.covers_site(site)) && (!self.shell || granted.shell)
+    }
+
+    /// As the job's own grant.
+    pub fn needs(&self) -> Needs {
+        Needs {
+            sites: self.sites.clone(),
+            shell: self.shell,
+            ..Needs::default()
+        }
+    }
+
+    /// For a card and the model: what goes with the message.
+    pub fn describe(&self) -> String {
+        let mut parts: Vec<String> = self
+            .sites
+            .iter()
+            .map(|site| format!("clicks, typing and keys on {site}"))
+            .collect();
+        if self.shell {
+            parts.push("commands that would ask".to_string());
+        }
+        parts.join("; ")
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -208,6 +297,23 @@ fn items_of(items: &[Value], status_required: bool) -> Result<Vec<Item>, String>
                 }
                 name => name.map(String::from),
             };
+            let agent = match text(&item["agent"]) {
+                Some(name) if name.chars().count() > 40 || name.chars().any(char::is_control) => {
+                    return Err(format!("step {n}'s agent: give the agent's name, as agents lists it"));
+                }
+                name => name.map(String::from),
+            };
+            // Only an id agentd gave (a card's steps, edited): 12 hex digits.
+            let agent_id = text(&item["agent_id"])
+                .filter(|id| id.len() == 12 && id.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()))
+                .filter(|_| agent.is_some())
+                .map(String::from);
+            if agent.is_some() && (app.is_some() || !keys.is_empty() || install.is_some()) {
+                return Err(format!(
+                    "step {n}: a step for an agent takes its site and commands only; saved keys, apps and installs \
+                     are its own to ask for"
+                ));
+            }
             Ok(Item {
                 step: clip(step),
                 status,
@@ -217,6 +323,8 @@ fn items_of(items: &[Value], status_required: bool) -> Result<Vec<Item>, String>
                 keys,
                 commands: Vec::new(),
                 install,
+                agent,
+                agent_id,
             })
         })
         .collect()
@@ -263,6 +371,21 @@ impl Needs {
     pub fn of(items: &[Item]) -> Self {
         let mut needs = Self::default();
         for item in items {
+            // A step for an agent: that it may be messaged, and what may be
+            // passed along to it. Unresolved (no id), it grants nothing.
+            if item.agent.is_some() {
+                if let Some(id) = &item.agent_id {
+                    let pass = needs.agents.entry(id.clone()).or_default();
+                    if pass.name.is_empty() {
+                        pass.name = item.agent.clone().unwrap_or_default();
+                    }
+                    if let Some(site) = &item.site {
+                        push_new(&mut pass.sites, site);
+                    }
+                    pass.shell |= item.shell;
+                }
+                continue;
+            }
             if let Some(site) = &item.site {
                 push_new(&mut needs.sites, site);
             }
@@ -298,6 +421,7 @@ impl Needs {
             && self.keys.is_empty()
             && self.commands.is_empty()
             && self.installs.is_empty()
+            && self.agents.is_empty()
     }
 
     /// What this has that `other` doesn't.
@@ -334,6 +458,13 @@ impl Needs {
                 .filter(|i| !other.installs.contains(i))
                 .cloned()
                 .collect(),
+            // An agent whose pass `other` doesn't cover, as a whole.
+            agents: self
+                .agents
+                .iter()
+                .filter(|(id, pass)| other.agents.get(*id).is_none_or(|granted| !pass.within(granted)))
+                .map(|(id, pass)| (id.clone(), pass.clone()))
+                .collect(),
         }
     }
 
@@ -346,6 +477,18 @@ impl Needs {
         all.keys.extend(other.without(self).keys);
         all.commands.extend(other.without(self).commands);
         all.installs.extend(other.without(self).installs);
+        for (id, pass) in &other.agents {
+            let joined = all.agents.entry(id.clone()).or_default();
+            if joined.name.is_empty() {
+                joined.name = pass.name.clone();
+            }
+            for site in &pass.sites {
+                if !joined.sites.contains(site) {
+                    joined.sites.push(site.clone());
+                }
+            }
+            joined.shell |= pass.shell;
+        }
         all
     }
 
@@ -359,6 +502,12 @@ impl Needs {
             .or_else(|| self.keys.first().map(|k| format!("using the key {k}")))
             .or_else(|| self.commands.first().map(|c| format!("the command `{c}`")))
             .or_else(|| self.installs.first().map(|i| format!("installing {i}")))
+            .or_else(|| {
+                self.agents
+                    .values()
+                    .next()
+                    .map(|p| format!("messages to {}", p.name))
+            })
     }
 
     /// Whether a granted site covers this host: the host itself, a host
@@ -416,6 +565,12 @@ impl Needs {
             Some("install") => card["name"]
                 .as_str()
                 .is_some_and(|name| self.installs.iter().any(|i| i == name)),
+            // A message to an agent the grant names, passing no more than it allows.
+            Some("agent") => card["to"].as_str().is_some_and(|id| {
+                self.agents
+                    .get(id)
+                    .is_some_and(|granted| Pass::of(&card["pass"], "").within(granted))
+            }),
             _ => false,
         }
     }
@@ -460,6 +615,12 @@ impl Needs {
                 }
             }
             Some("install") => needs.installs.extend(text("name")),
+            Some("agent") => {
+                if let Some(id) = text("to") {
+                    let name = text("to_name").unwrap_or_else(|| id.clone());
+                    needs.agents.insert(id, Pass::of(&card["pass"], &name));
+                }
+            }
             _ => {}
         }
         needs
@@ -493,6 +654,14 @@ impl Needs {
         for name in &self.installs {
             parts.push(format!("installing {name}"));
         }
+        for pass in self.agents.values() {
+            let passed = pass.describe();
+            parts.push(if passed.is_empty() {
+                format!("messages to {}", pass.name)
+            } else {
+                format!("messages to {}, passing along {passed}", pass.name)
+            });
+        }
         parts.join("; ")
     }
 }
@@ -514,7 +683,10 @@ pub fn describe(plan: &[Item]) -> String {
                 Status::InProgress => "[in progress]",
                 Status::Pending => "[ ]",
             };
-            format!("{mark} {}", item.step)
+            match &item.agent {
+                Some(agent) => format!("{mark} {} ({agent})", item.step),
+                None => format!("{mark} {}", item.step),
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -524,7 +696,10 @@ pub fn describe(plan: &[Item]) -> String {
 pub fn numbered(plan: &[Item]) -> String {
     plan.iter()
         .enumerate()
-        .map(|(i, item)| format!("{}. {}", i + 1, item.step))
+        .map(|(i, item)| match &item.agent {
+            Some(agent) => format!("{}. {} ({agent})", i + 1, item.step),
+            None => format!("{}. {}", i + 1, item.step),
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -533,6 +708,53 @@ pub fn numbered(plan: &[Item]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_step_for_an_agent_grants_what_may_be_passed_to_it_and_nothing_to_the_main_agent() {
+        let mut items = parse(&json!({"items": [
+            {"step": "Ask Research to update the sheet", "status": "pending", "agent": "Research",
+             "site": "docs.google.com", "commands": true, "agent_id": "ffffffffffff"},
+            {"step": "Read the mail", "status": "pending", "site": "mail.google.com"},
+        ]}))
+        .unwrap();
+        // agentd resolves the name; until then a step for an agent grants nothing.
+        assert_eq!(items[0].agent_id.as_deref(), Some("ffffffffffff"));
+        items[0].agent_id = None;
+        assert!(Needs::of(&items).agents.is_empty() && Needs::of(&items).sites == ["mail.google.com"]);
+        items[0].agent_id = Some("0a1b2c3d4e5f".into());
+        let needs = Needs::of(&items);
+        assert_eq!(
+            needs.sites,
+            ["mail.google.com"],
+            "Research's site isn't the main agent's"
+        );
+        assert!(!needs.shell, "nor its commands");
+        let research = &needs.agents["0a1b2c3d4e5f"];
+        assert_eq!(
+            (research.name.as_str(), research.sites.as_slice(), research.shell),
+            ("Research", &["docs.google.com".to_string()][..], true)
+        );
+        // A message to Research passing that site is covered; another site isn't.
+        let card = |sites: Value| json!({"kind": "agent", "to": "0a1b2c3d4e5f", "pass": {"sites": sites, "commands": true}});
+        assert!(needs.covers(&card(json!(["docs.google.com"]))));
+        assert!(needs.covers(&card(json!([]))), "messaging it at all");
+        // (A grant reaches the rest of its registrable domain, as a plan's does.)
+        assert!(needs.covers(&card(json!(["sheets.google.com"]))));
+        assert!(!needs.covers(&card(json!(["mail.example.org"]))));
+        assert!(
+            !needs.covers(&json!({"kind": "agent", "to": "0a1b2c3d4e60", "pass": {}})),
+            "another agent"
+        );
+        assert!(needs.describe().contains("messages to Research, passing along clicks, typing and keys on docs.google.com; commands that would ask"));
+        // An edit can't move Research's site to the main agent (an app that drops `agent`).
+        let card = json!({"kind": "plan", "steps": items});
+        let moved = json!([{"step": "Ask Research to update the sheet", "status": "pending", "site": "docs.google.com"}]);
+        assert!(edited(&card, &moved).is_err());
+        let kept = json!([{"step": "Update the sheet", "status": "pending", "agent": "Research", "agent_id": "0a1b2c3d4e5f"}]);
+        assert!(edited(&card, &kept).is_ok(), "taking its site off is fine");
+        // Agents take a site and commands only.
+        assert!(parse(&json!({"items": [{"step": "x", "status": "pending", "agent": "Research", "keys": ["GITHUB_TOKEN"]}]})).is_err());
+    }
 
     #[test]
     fn a_plan_replaces_the_old_one_whole() {

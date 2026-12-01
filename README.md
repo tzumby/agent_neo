@@ -434,6 +434,21 @@ the current approval and settings screens.
 - **Conversations**: several chats, each with its own history, browser window
   and cards; memory, keys, schedules and settings are shared. Up to three
   work at the same moment (`MAX_PARALLEL_TASKS`); more wait their turn.
+- **Agents**: one per project, each with its own Chrome (so its own Google
+  account and sign-ins), conversations, memory, keys and schedules. **New
+  agent** in the app takes a name, a colour and what it's for; open its
+  browser from its page to sign in. The app's list of agents shows what
+  each one is doing, and **Needs you** lists every agent's cards. Your main
+  agent sees them: ask it "what is Research working on?", or "ask Research
+  to …" (a job, in a conversation of Research's that the row in your chat
+  opens), or to wait for Research's answer and carry on with it. After the
+  main agent has read a page or another agent's work, a message from it to
+  an agent waits for your OK on a card. A plan you approve can name an
+  agent and a site, and an agent's page lists sites it may click and type on
+  without asking. A home desktop has room for 5 (`agentd_agent_slots` in
+  `ansible/inventory/group_vars/home.yml`); the AWS desktop has none unless
+  you set it, as each agent's Chrome takes about half a gigabyte. Delete one
+  on its page, with its name typed: its data, Chrome profile and files go.
 - **Long tasks**: there's no cap on steps. Instead, a **supervisor** checks on a
   running task every 30 minutes of work or 60 model turns, whichever comes
   first (`agentd_review_every_minutes`, `agentd_review_every_steps`). The
@@ -498,6 +513,7 @@ make agentd-telemetry TASK=<id>  # one task call by call: tokens, cache, tools
 make cdp            # Chrome's DevTools on localhost:9222, for scripts/browser.py
 make stop / start   # stop the desktop when you don't need it (the disk stays)
 make agentd-reset   # wipe the chat, memories, schedules, keys and Chrome's profile (asks first)
+make agentd-reset AGENTS=1       # …on a desktop with agents: they go too, with their Chromes' sign-ins
 ```
 
 ## The iPhone and Mac apps (optional)
@@ -711,6 +727,13 @@ On a home PC, some of this works differently: see
 - **Outside content** (web pages, command output) reaches the model wrapped as
   untrusted. After the agent has read any, commands that could send data out
   wait for your OK.
+- **Agents you make** keep their projects apart: each has its own Chrome
+  profile, its own Linux user for commands (a home only it can read), and
+  its own conversations, memory and keys in agentd. An agent's work is
+  outside content to the main agent, and no agent answers a card: the main
+  agent passes along only what a plan you approved names for that agent.
+  They still share agentd, the screen, the proxy's allowlist and the shell's
+  tools ([docs/project-agents.md](docs/project-agents.md) §12).
 - **The API** listens on a Unix socket only tailnet-proxy can open, so the
   agent can't approve its own requests.
 - **The disk** is encrypted with its own KMS key. Deleting the key makes the
@@ -794,6 +817,9 @@ secrets from your Keychain (`security delete-generic-password -a neo-agent -s
 - [docs/architecture.md](docs/architecture.md) covers how it all fits
   together in detail; [docs/memory-v2.md](docs/memory-v2.md) covers the
   agent's memory.
+- [docs/project-agents.md](docs/project-agents.md) is the plan for agents (2026-11-29, not
+  built yet): an agent for each project, with its own Chrome, memory and
+  Linux user, overseen by the main agent.
 - Ansible `become` uses classic sudo (`sudo.ws`). Ubuntu 26.04's default
   `sudo-rs` swallows the SSM connection plugin's end-of-command marker, so
   every privileged task would hang until timeout.

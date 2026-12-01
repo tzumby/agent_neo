@@ -189,25 +189,32 @@ pub fn check_value(value: &str) -> Result<&str, String> {
 
 pub struct Secrets {
     dir: PathBuf,
-    /// (name, value), longest value first, so a value inside another is
-    /// redacted after it.
-    values: RwLock<Vec<(String, String)>>,
+    /// (agent, name, value), longest value first, so a value inside another
+    /// is redacted after it.
+    values: RwLock<Vec<(String, String, String)>>,
+}
+
+/// An agent's id as its keys' directory is named (12 hex digits; the main
+/// agent's keys are in the directory itself, docs/project-agents.md §9.1).
+fn agent_dir_name(name: &str) -> bool {
+    name.len() == 12
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 impl Secrets {
-    /// Keeps keys in `dir` (created, mode 0700), loading those already there.
+    /// Keeps keys in `dir` (created, mode 0700), loading those already there:
+    /// the main agent's in `dir`, another agent's in `dir/<agent>`.
     pub fn open(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         let mut values = Vec::new();
+        load(dir, crate::store::MAIN, &mut values)?;
         for entry in std::fs::read_dir(dir)?.filter_map(Result::ok) {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if check_name(&name).is_err() {
-                continue; // temporary files and anything else
-            }
-            match std::fs::read_to_string(entry.path()) {
-                Ok(value) => values.push((name, value.trim().to_string())),
-                Err(err) => tracing::warn!(%err, name, "couldn't read a saved key"),
+            if agent_dir_name(&name) && entry.path().is_dir() {
+                load(&entry.path(), &name, &mut values)?;
             }
         }
         let secrets = Self {
@@ -218,38 +225,59 @@ impl Secrets {
         Ok(secrets)
     }
 
-    fn set(&self, mut values: Vec<(String, String)>) {
-        values.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+    fn set(&self, mut values: Vec<(String, String, String)>) {
+        values.sort_by(|a, b| b.2.len().cmp(&a.2.len()).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
         *self.values.write().unwrap() = values;
     }
 
+    /// Where an agent's keys are.
+    fn dir_of(&self, agent: &str) -> PathBuf {
+        if agent == crate::store::MAIN {
+            self.dir.clone()
+        } else {
+            self.dir.join(agent)
+        }
+    }
+
     /// The file systemd loads the key from (LoadCredential).
-    pub fn path(&self, name: &str) -> PathBuf {
-        self.dir.join(name)
+    pub fn path(&self, agent: &str, name: &str) -> PathBuf {
+        self.dir_of(agent).join(name)
     }
 
-    pub fn has(&self, name: &str) -> bool {
-        self.values.read().unwrap().iter().any(|(n, _)| n == name)
+    pub fn has(&self, agent: &str, name: &str) -> bool {
+        self.values
+            .read()
+            .unwrap()
+            .iter()
+            .any(|(a, n, _)| a == agent && n == name)
     }
 
-    pub fn names(&self) -> Vec<String> {
+    /// An agent's keys' names.
+    pub fn names(&self, agent: &str) -> Vec<String> {
         let mut names: Vec<String> = self
             .values
             .read()
             .unwrap()
             .iter()
-            .map(|(n, _)| n.clone())
+            .filter(|(a, _, _)| a == agent)
+            .map(|(_, n, _)| n.clone())
             .collect();
         names.sort();
         names
     }
 
-    /// Saves a key (replacing one of that name): written to a temporary file
-    /// with mode 0600, then renamed into place.
-    pub fn put(&self, name: &str, value: &str) -> Result<()> {
+    /// Saves an agent's key (replacing one of that name): written to a
+    /// temporary file with mode 0600, then renamed into place.
+    pub fn put(&self, agent: &str, name: &str, value: &str) -> Result<()> {
         check_name(name).map_err(anyhow::Error::msg)?;
         let value = check_value(value).map_err(anyhow::Error::msg)?;
-        let temporary = self.dir.join(format!(".{name}.new"));
+        if agent != crate::store::MAIN && !agent_dir_name(agent) {
+            anyhow::bail!("not an agent's id: {agent}");
+        }
+        let dir = self.dir_of(agent);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        let temporary = dir.join(format!(".{name}.new"));
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -258,25 +286,25 @@ impl Secrets {
             .open(&temporary)?;
         file.write_all(value.as_bytes())?;
         file.sync_all()?;
-        std::fs::rename(&temporary, self.path(name))?;
-        let mut values: Vec<(String, String)> = self
+        std::fs::rename(&temporary, self.path(agent, name))?;
+        let mut values: Vec<(String, String, String)> = self
             .values
             .read()
             .unwrap()
             .iter()
-            .filter(|(n, _)| n != name)
+            .filter(|(a, n, _)| !(a == agent && n == name))
             .cloned()
             .collect();
-        values.push((name.to_string(), value.to_string()));
+        values.push((agent.to_string(), name.to_string(), value.to_string()));
         self.set(values);
         Ok(())
     }
 
-    pub fn remove(&self, name: &str) -> Result<bool> {
-        if check_name(name).is_err() || !self.has(name) {
+    pub fn remove(&self, agent: &str, name: &str) -> Result<bool> {
+        if check_name(name).is_err() || !self.has(agent, name) {
             return Ok(false);
         }
-        match std::fs::remove_file(self.path(name)) {
+        match std::fs::remove_file(self.path(agent, name)) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
@@ -286,16 +314,39 @@ impl Secrets {
             .read()
             .unwrap()
             .iter()
-            .filter(|(n, _)| n != name)
+            .filter(|(a, n, _)| !(a == agent && n == name))
             .cloned()
             .collect();
         self.set(values);
         Ok(true)
     }
 
-    /// The saved keys a command uses: those it names (`$NAME`, `${NAME}`) and
-    /// those asked for. Also returns the asked-for names that aren't saved.
-    pub fn used_by(&self, command: &str, asked: &[String]) -> (Vec<String>, Vec<String>) {
+    /// Removes every key of a deleted agent, and its directory.
+    pub fn remove_agent(&self, agent: &str) -> Result<()> {
+        if agent == crate::store::MAIN || !agent_dir_name(agent) {
+            anyhow::bail!("not an agent's id: {agent}");
+        }
+        match std::fs::remove_dir_all(self.dir_of(agent)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        let values = self
+            .values
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(a, _, _)| a != agent)
+            .cloned()
+            .collect();
+        self.set(values);
+        Ok(())
+    }
+
+    /// The agent's saved keys a command uses: those it names (`$NAME`,
+    /// `${NAME}`) and those asked for. Also returns the asked-for names that
+    /// aren't saved.
+    pub fn used_by(&self, agent: &str, command: &str, asked: &[String]) -> (Vec<String>, Vec<String>) {
         let mut used = Vec::new();
         let mut unknown = Vec::new();
         let named = REFERENCE.captures_iter(command).map(|c| c[1].to_string());
@@ -303,7 +354,7 @@ impl Secrets {
             if used.contains(&name) || unknown.contains(&name) {
                 continue;
             }
-            if self.has(&name) {
+            if self.has(agent, &name) {
                 used.push(name);
             } else if asked.iter().any(|a| a.trim() == name) {
                 unknown.push(name);
@@ -313,11 +364,12 @@ impl Secrets {
         (used, unknown)
     }
 
-    /// The text with every saved value replaced by `[secret NAME]`.
+    /// The text with every saved value, every agent's, replaced by
+    /// `[secret NAME]`.
     pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
         let values = self.values.read().unwrap();
         let mut text = Cow::Borrowed(text);
-        for (name, value) in values.iter() {
+        for (_, name, value) in values.iter() {
             if value.len() >= MIN_LEN && text.contains(value.as_str()) {
                 text = Cow::Owned(text.replace(value.as_str(), &format!("[secret {name}]")));
             }
@@ -330,11 +382,17 @@ impl Secrets {
         matches!(self.redact(text), Cow::Owned(_))
     }
 
-    /// Every saved (name, value), longest value first: for redacting output
-    /// before it's cut to size (shell.rs), where `redact` afterwards could
-    /// miss a value split at the cut. Never for anything the model sees.
+    /// Every saved (name, value), every agent's, longest value first: for
+    /// redacting output before it's cut to size (shell.rs), where `redact`
+    /// afterwards could miss a value split at the cut. Never for anything
+    /// the model sees.
     pub fn snapshot(&self) -> Vec<(String, String)> {
-        self.values.read().unwrap().clone()
+        self.values
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(_, n, v)| (n.clone(), v.clone()))
+            .collect()
     }
 
     /// Redacts every string in a JSON value.
@@ -355,9 +413,25 @@ impl Secrets {
     }
 }
 
+/// An agent's key files in `dir` into `values`.
+fn load(dir: &Path, agent: &str, values: &mut Vec<(String, String, String)>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)?.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if check_name(&name).is_err() || !entry.path().is_file() {
+            continue; // temporary files, agents' directories and anything else
+        }
+        match std::fs::read_to_string(entry.path()) {
+            Ok(value) => values.push((agent.to_string(), name, value.trim().to_string())),
+            Err(err) => tracing::warn!(%err, name, agent, "couldn't read a saved key"),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::MAIN;
     use serde_json::json;
 
     fn temporary() -> PathBuf {
@@ -429,22 +503,22 @@ mod tests {
         let dir = temporary();
         let secrets = Secrets::open(&dir).unwrap();
         secrets
-            .put("GITHUB_TOKEN", " github_pat_11ABCDEFG0123456789\n")
+            .put(MAIN, "GITHUB_TOKEN", " github_pat_11ABCDEFG0123456789\n")
             .unwrap();
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir), 0o700);
-        assert_eq!(mode(&secrets.path("GITHUB_TOKEN")), 0o600);
+        assert_eq!(mode(&secrets.path(MAIN, "GITHUB_TOKEN")), 0o600);
         assert_eq!(
-            std::fs::read_to_string(secrets.path("GITHUB_TOKEN")).unwrap(),
+            std::fs::read_to_string(secrets.path(MAIN, "GITHUB_TOKEN")).unwrap(),
             "github_pat_11ABCDEFG0123456789"
         );
-        assert!(secrets.put("lower", "abcdefghijk").is_err());
+        assert!(secrets.put(MAIN, "lower", "abcdefghijk").is_err());
 
         let reopened = Secrets::open(&dir).unwrap();
-        assert_eq!(reopened.names(), ["GITHUB_TOKEN"]);
-        assert!(reopened.remove("GITHUB_TOKEN").unwrap());
-        assert!(!reopened.remove("GITHUB_TOKEN").unwrap());
-        assert!(!reopened.path("GITHUB_TOKEN").exists());
+        assert_eq!(reopened.names(MAIN), ["GITHUB_TOKEN"]);
+        assert!(reopened.remove(MAIN, "GITHUB_TOKEN").unwrap());
+        assert!(!reopened.remove(MAIN, "GITHUB_TOKEN").unwrap());
+        assert!(!reopened.path(MAIN, "GITHUB_TOKEN").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -452,8 +526,10 @@ mod tests {
     fn values_are_redacted_everywhere() {
         let dir = temporary();
         let secrets = Secrets::open(&dir).unwrap();
-        secrets.put("TOGETHER_API_KEY", "tgp_v1_secretvalue").unwrap();
-        secrets.put("SHORTER", "secretvalue").unwrap();
+        secrets
+            .put(MAIN, "TOGETHER_API_KEY", "tgp_v1_secretvalue")
+            .unwrap();
+        secrets.put(MAIN, "SHORTER", "secretvalue").unwrap();
         assert_eq!(
             secrets.redact("key=tgp_v1_secretvalue; other=secretvalue"),
             "key=[secret TOGETHER_API_KEY]; other=[secret SHORTER]"
@@ -470,20 +546,70 @@ mod tests {
     }
 
     #[test]
+    fn each_agent_has_its_own_keys_and_every_value_is_redacted() {
+        let dir = temporary();
+        let secrets = Secrets::open(&dir).unwrap();
+        let research = "0a1b2c3d4e5f";
+        secrets
+            .put(MAIN, "GITHUB_TOKEN", "github_pat_main_0123456789")
+            .unwrap();
+        secrets
+            .put(research, "GITHUB_TOKEN", "github_pat_research_0123456789")
+            .unwrap();
+        assert!(
+            secrets.put("../escape", "X_TOKEN", "abcdefghijk").is_err(),
+            "an agent's id only"
+        );
+        assert_eq!(secrets.names(MAIN), ["GITHUB_TOKEN"]);
+        assert_eq!(secrets.names(research), ["GITHUB_TOKEN"]);
+        assert_eq!(
+            secrets.path(research, "GITHUB_TOKEN"),
+            dir.join(research).join("GITHUB_TOKEN")
+        );
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir.join(research)), 0o700);
+        // A command gets its own agent's key only.
+        assert_eq!(
+            secrets.used_by("ffffffffffff", "echo $GITHUB_TOKEN", &[]).0,
+            Vec::<String>::new()
+        );
+        // Every agent's value is redacted wherever it shows.
+        let text = "main github_pat_main_0123456789, research github_pat_research_0123456789";
+        assert_eq!(
+            secrets.redact(text),
+            "main [secret GITHUB_TOKEN], research [secret GITHUB_TOKEN]"
+        );
+        // Both come back after a restart; a deleted agent's go with its directory.
+        let reopened = Secrets::open(&dir).unwrap();
+        assert_eq!(reopened.names(research), ["GITHUB_TOKEN"]);
+        reopened.remove_agent(research).unwrap();
+        assert!(reopened.names(research).is_empty());
+        assert!(!dir.join(research).exists());
+        assert_eq!(reopened.names(MAIN), ["GITHUB_TOKEN"]);
+        assert!(reopened.remove_agent(MAIN).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_command_gets_the_keys_it_names_or_asks_for() {
         let dir = temporary();
         let secrets = Secrets::open(&dir).unwrap();
-        secrets.put("GITHUB_TOKEN", "github_pat_0123456789").unwrap();
-        secrets.put("TOGETHER_API_KEY", "tgp_v1_0123456789").unwrap();
-        let (used, unknown) = secrets.used_by("echo \"${GITHUB_TOKEN}\" $HOME", &[]);
+        secrets
+            .put(MAIN, "GITHUB_TOKEN", "github_pat_0123456789")
+            .unwrap();
+        secrets
+            .put(MAIN, "TOGETHER_API_KEY", "tgp_v1_0123456789")
+            .unwrap();
+        let (used, unknown) = secrets.used_by(MAIN, "echo \"${GITHUB_TOKEN}\" $HOME", &[]);
         assert_eq!((used, unknown), (vec!["GITHUB_TOKEN".to_string()], vec![]));
         let (used, unknown) = secrets.used_by(
+            MAIN,
             "opencode run hi",
             &["TOGETHER_API_KEY".into(), "OPENAI_API_KEY".into()],
         );
         assert_eq!(used, ["TOGETHER_API_KEY"]);
         assert_eq!(unknown, ["OPENAI_API_KEY"]);
-        assert_eq!(secrets.used_by("ls -la", &[]), (vec![], vec![]));
+        assert_eq!(secrets.used_by(MAIN, "ls -la", &[]), (vec![], vec![]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

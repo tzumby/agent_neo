@@ -7,7 +7,7 @@ import { busyButton, day, fill, h, icon, when } from "./dom.js";
 import { isValidName, normalizedName } from "./keys.js";
 import { keyLabel, keySource, modelKeyForm, providerOf, savedWords } from "./modelkeys.js";
 import { deviceLabel, fromBase64Url, iosOutsideHomeScreen, ownSubscription, pushState, pushSupported } from "./push.js";
-import { axisMoney, budgetShare, chartDays, compact, kindRows, modelName, money, niceCeiling, shortDate, todayIn } from "./usage.js";
+import { agentRows, axisMoney, budgetShare, chartDays, compact, kindRows, modelName, money, niceCeiling, shortDate, todayIn } from "./usage.js";
 
 // --- Conversations -------------------------------------------------------------------
 
@@ -24,7 +24,7 @@ export function mountChats(store, view, { newConversation }) {
 
   function render(force = false) {
     if (view.hidden) return;
-    const state = [store.sessions, store.archived, store.currentId, store.sessionsSupported, store.runningLimit, open, renaming, archivedOpen];
+    const state = [store.sessions, store.archived, store.currentId, store.sessionsSupported, store.runningLimit, open, renaming, archivedOpen, store.agent, store.currentAgent?.name];
     if (!force && state.every((value, i) => value === drawn[i])) return;
     // Typing a new name: not redrawn under the person's fingers.
     if (!force && body.querySelector(".chat-rename")?.contains(document.activeElement)) return;
@@ -34,7 +34,7 @@ export function mountChats(store, view, { newConversation }) {
     const sessions = store.sessions;
     fill(body,
       h("div", { class: "page-head" },
-        h("p", { class: "lede" }, `Each has its own history and browser window. Up to ${store.runningLimit || 3} work at once; memory, keys and settings are shared.`),
+        h("p", { class: "lede" }, chatsLede(store)),
         add),
       !sessions.length && store.sessionsSupported !== true
         ? h("p", { class: "muted" }, "Loading conversations…")
@@ -150,6 +150,19 @@ export function mountChats(store, view, { newConversation }) {
   };
 }
 
+/** What the list says it is: with agents (docs/project-agents.md), whose. */
+function chatsLede(store) {
+  const limit = store.runningLimit || 3;
+  const agent = store.agent !== MAIN ? store.currentAgent : null;
+  if (agent) {
+    return `${agent.name}'s conversations. Each has its own history and a window in ${agent.name}'s Chrome; its memory, schedules and keys are ${agent.name}'s own. Up to ${limit} conversations work at once, across every agent.`;
+  }
+  if (store.agents.length > 1) {
+    return `The main agent's conversations. Each has its own history and browser window. Up to ${limit} work at once, across every agent; the main agent's memory and keys are its own, and settings are shared.`;
+  }
+  return `Each has its own history and browser window. Up to ${limit} work at once; memory, keys and settings are shared.`;
+}
+
 /** A spinner while it works; words for the rest. */
 function chatBadge(badge) {
   if (!badge) return null;
@@ -187,6 +200,10 @@ export function mountDesktop(store, view) {
   return {
     enter() {
       renderBar();
+      // Each agent has its own Chrome, and another's may be in front: this
+      // conversation's comes forward (an older desktop answers 404).
+      const action = store.timeline.visible().find((item) => item.type === "action");
+      store.api.sessionBrowserFront(store.currentId, action?.id).catch(() => {});
       if (!frame.firstChild) {
         frame.append(h("iframe", {
           title: "Your desktop",
@@ -209,7 +226,7 @@ export function mountSchedules(store, view) {
     fill(body, h("p", { class: "muted" }, "Loading schedules…"));
     let schedules;
     try {
-      schedules = await store.api.schedules();
+      schedules = await store.api.schedules(store.agent);
     } catch (error) {
       fill(body, h("p", { class: "error" }, `Couldn't load the schedules: ${error.message}`));
       return;
@@ -217,7 +234,7 @@ export function mountSchedules(store, view) {
     if (!schedules.length) {
       fill(body,
         h("p", null, "No schedules yet."),
-        h("p", { class: "muted" }, "Ask your agent in the chat, for example: “Send me a security report every weekday at 8:00.”"));
+        h("p", { class: "muted" }, `Ask ${agentWords(store)} in the chat, for example: “Send me a security report every weekday at 8:00.”`));
       return;
     }
     fill(body, h("ul", { class: "list" }, schedules.map(row)));
@@ -254,6 +271,11 @@ export function mountSchedules(store, view) {
   return { enter: load };
 }
 
+/** "your agent", or the agent on screen by name. */
+function agentWords(store) {
+  return store.agent !== MAIN && store.currentAgent ? store.currentAgent.name : "your agent";
+}
+
 // --- Keys and tokens -----------------------------------------------------------------
 
 const SUGGESTED = [
@@ -270,13 +292,15 @@ export function mountKeys(store, view) {
     let secrets = [];
     let problem = null;
     try {
-      secrets = await store.api.secrets();
+      secrets = await store.api.secrets(store.agent);
     } catch (error) {
       problem = error.message;
     }
     const names = new Set(secrets.map((s) => s.name));
     fill(body,
-      h("p", { class: "lede" }, "Keys the agent uses for your services, kept only on your desktop. The agent uses them by name and never sees them, and this page can't show them again."),
+      h("p", { class: "lede" }, store.agent !== MAIN && store.currentAgent
+        ? `Keys ${store.currentAgent.name} uses for this project's services, kept only on your desktop: no other agent gets them. It uses them by name and never sees them, and this page can't show them again.`
+        : "Keys the agent uses for your services, kept only on your desktop. The agent uses them by name and never sees them, and this page can't show them again."),
       problem ? h("p", { class: "error" }, `Couldn't load the keys: ${problem}`) : null,
       secrets.length ? h("ul", { class: "list" }, secrets.map(row)) : h("p", { class: "muted" }, "No keys saved yet."),
       addForm(names));
@@ -292,7 +316,7 @@ export function mountKeys(store, view) {
     remove.addEventListener("click", () => busyButton(remove, async () => {
       if (!confirm(`Delete ${s.label || s.name}? Tasks that use $${s.name} will ask for it again.`)) return;
       try {
-        await store.api.deleteSecret(s.name);
+        await store.api.deleteSecret(s.name, store.agent);
       } catch (error) {
         store.notice(error.message);
       }
@@ -348,7 +372,7 @@ export function mountKeys(store, view) {
       if (!value.value) return value.focus();
       busyButton(save, async () => {
         try {
-          await store.api.saveSecret(n, value.value, label.value.trim() || n);
+          await store.api.saveSecret(n, value.value, label.value.trim() || n, undefined, store.agent);
           value.value = "";
           store.notice(`Saved ${label.value.trim() || n}.`);
           await load();
@@ -791,6 +815,9 @@ function breakdowns(u) {
   };
   const list = (value) => (Array.isArray(value) ? value : []);
   const kinds = kindRows(u.by_kind).filter((k) => k.cost > 0);
+  const agents = agentRows(u.by_agent).map((a) => ({
+    name: a.name, cost: a.cost, detail: a.today > 0 ? `${runs(a.runs)} · ${money(a.today)} today` : runs(a.runs),
+  }));
   const models = list(u.by_model).map((m) => {
     const tokens = [`${compact(m.input_tokens)} in`, `${compact(m.output_tokens)} out`];
     if (m.cached_tokens > 0) tokens.push(`${compact(m.cached_tokens)} cached`);
@@ -802,6 +829,7 @@ function breakdowns(u) {
     h("h2", { class: "page-h2" }, "This month"),
     h("div", { class: "breakdowns" },
       group("By kind", kinds, "Nothing yet this month."),
+      agents.length ? group("By agent", agents, "") : null,
       group("By model", models, "No model calls yet this month."),
       group("By conversation", sessions, "No chats yet this month."),
       group("By schedule", schedules, "No scheduled runs this month.")));

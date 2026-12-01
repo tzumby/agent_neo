@@ -45,6 +45,16 @@
         home_problems: "{{ home_problems + ['Only ' ~ ansible_facts.memtotal_mb ~ ' MB of RAM: Chrome, the desktop and agentd need 4 GB.'] if ansible_facts.memtotal_mb < 3000 else home_problems }}"
         home_notes: "{{ home_notes + [ansible_facts.memtotal_mb ~ ' MB of RAM: it works, but 8 GB or more is comfortable.'] if 3000 <= ansible_facts.memtotal_mb < 7000 else home_notes }}"
 
+    # Each agent the user makes (docs/project-agents.md) has a Chrome of its
+    # own: about 1 GB more each, beyond the 4 GB above.
+    - name: Check memory for the agent slots
+      ansible.builtin.set_fact:
+        home_notes: "{{ home_notes + [ansible_facts.memtotal_mb ~ ' MB of RAM for ' ~ agentd_agent_slots ~ ' agent slots: each agent needs about 1 GB more. Set agentd_agent_slots lower in group_vars/home.yml, or make fewer agents.'] }}"
+      when:
+        - (agentd_agent_slots | default(0) | int) > 0
+        - ansible_facts.memtotal_mb >= 3000
+        - ansible_facts.memtotal_mb < 3000 + 900 * (agentd_agent_slots | int)
+
     - name: Check disk space
       ansible.builtin.set_fact:
         home_problems: "{{ home_problems + ['Only ' ~ (home_root.size_available / 1e9) | round(1) ~ ' GB free on /: leave 20 GB for the desktop, Chrome and Nix.'] }}"

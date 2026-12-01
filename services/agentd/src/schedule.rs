@@ -467,6 +467,8 @@ fn advance(agent: &Agent, schedule: &Schedule, now: i64, ran: Option<i64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::store::MAIN;
 
     #[test]
     fn clips_long_text() {
@@ -549,7 +551,15 @@ mod tests {
             .unwrap()
             .to_string();
         let made = agent
-            .add_user_schedule("Hourly check", "Check the build", "0 * * * *", None, None, true)
+            .add_user_schedule(
+                MAIN,
+                "Hourly check",
+                "Check the build",
+                "0 * * * *",
+                None,
+                None,
+                true,
+            )
             .unwrap();
         let id = made["id"].as_i64().unwrap();
         agent.store.set_schedule_session(id, &c1).unwrap();

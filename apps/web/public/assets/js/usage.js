@@ -116,6 +116,25 @@ export function kindRows(byKind) {
     .sort((a, b) => b.cost - a.cost);
 }
 
+/**
+ * This month by agent (agentd 0.29.0), most expensive first, with today's
+ * cost. Empty while the main agent is the only one that ran: the breakdown
+ * would say nothing the totals don't.
+ */
+export function agentRows(byAgent) {
+  const list = (Array.isArray(byAgent) ? byAgent : []).filter((a) => a && typeof a.id === "string");
+  if (!list.some((a) => a.id !== "main")) return [];
+  return list
+    .map((a) => ({
+      id: a.id,
+      name: a.id === "main" ? "Main agent" : a.name || "A deleted agent",
+      cost: amount(a.cost),
+      runs: amount(a.runs),
+      today: amount(a.today),
+    }))
+    .sort((a, b) => b.cost - a.cost || b.runs - a.runs);
+}
+
 /** A model's name for people: "zai-org/GLM-5.3" is "GLM-5.3", "claude-opus-4-6" is "Claude Opus 4.6". */
 export function modelName(id) {
   const claude = /^claude-([a-z]+)-(\d+)(?:-(\d+))?$/.exec(id || "");

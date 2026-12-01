@@ -128,6 +128,32 @@ impl Cdp {
             .collect())
     }
 
+    /// Whether this Chrome answers on DevTools within `timeout`.
+    pub async fn answers(&self, timeout: Duration) -> bool {
+        self.http
+            .get(format!("{}/json/version", self.base))
+            .timeout(timeout)
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success())
+    }
+
+    /// Clears this Chrome's cookies, cache and site data (a deleted agent's
+    /// Chrome in local development; on a desktop its profile is removed).
+    pub async fn clear_browsing_data(&self) -> Result<()> {
+        let replies = self
+            .browser_calls(&[
+                ("Storage.clearCookies", json!({})),
+                ("Network.clearBrowserCache", json!({})),
+            ])
+            .await?;
+        replies
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| Err(anyhow!("no reply")))?;
+        Ok(())
+    }
+
     /// A new window with one blank tab, not brought to the front: a scheduled
     /// run's or a conversation's, so it never takes the tab the chat works in.
     pub async fn new_window(&self) -> Result<Target> {

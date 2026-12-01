@@ -2,5 +2,5 @@
 # Inputs for these fixed operations arrive on stdin and are validated by the helper.
 # No Defaults here: agentd runs sudo without a terminal, so no pty is allocated,
 # and Ubuntu 26.04's sudo-rs reads this file too.
-Cmnd_Alias NEO_AGENT_HELPER = /usr/local/libexec/neo-agent-privileged run-worker, /usr/local/libexec/neo-agent-privileged stop-worker, /usr/local/libexec/neo-agent-privileged apply-proxy{{ ', /usr/local/libexec/neo-agent-privileged install-snap' if agentd_app_installs | bool else '' }}
+Cmnd_Alias NEO_AGENT_HELPER = /usr/local/libexec/neo-agent-privileged run-worker, /usr/local/libexec/neo-agent-privileged stop-worker, /usr/local/libexec/neo-agent-privileged apply-proxy{{ ', /usr/local/libexec/neo-agent-privileged install-snap' if agentd_app_installs | bool else '' }}{{ ', /usr/local/libexec/neo-agent-privileged slot-up, /usr/local/libexec/neo-agent-privileged slot-down, /usr/local/libexec/neo-agent-privileged slot-wipe' if (agentd_agent_slots | int) > 0 else '' }}
 agentd ALL=(root) NOPASSWD: NEO_AGENT_HELPER

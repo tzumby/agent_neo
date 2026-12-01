@@ -36,6 +36,15 @@ async function request(method, path, body) {
 
 const enc = encodeURIComponent;
 
+/**
+ * "?agent=<id>" (or "&…" after other parameters) for an agent the person
+ * made (docs/project-agents.md); nothing for the main agent, so an older
+ * desktop gets the requests it knows.
+ */
+export function agentParam(agent, first = true) {
+  return agent && agent !== "main" ? `${first ? "?" : "&"}agent=${enc(agent)}` : "";
+}
+
 /** A message, with where the person is (for "tomorrow at 8"). */
 function withTime(text) {
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -59,9 +68,11 @@ export const api = {
     request("POST", `/api/v1/approvals/${enc(id)}`, { approved, text, plan, for_task: forTask || undefined, note: note || undefined }),
   resolve: (id, done) => request("POST", `/api/v1/actions/${enc(id)}`, { choice: done ? "done" : "skip" }),
   // Conversations (agentd 0.16): 404 on an older desktop.
-  sessions: (archived) => request("GET", `/api/v1/sessions${archived ? "?archived=1" : ""}`),
+  // `agent`: whose (agentd 0.29); the main agent's without one.
+  sessions: (archived, agent) =>
+    request("GET", `/api/v1/sessions${archived ? "?archived=1" : ""}${agentParam(agent, !archived)}`),
   getSession: (id) => request("GET", `/api/v1/sessions/${enc(id)}`),
-  createSession: () => request("POST", "/api/v1/sessions", {}),
+  createSession: (agent) => request("POST", "/api/v1/sessions", agent && agent !== "main" ? { agent } : {}),
   updateSession: (id, change) => request("PATCH", `/api/v1/sessions/${enc(id)}`, change),
   deleteSession: (id) => request("DELETE", `/api/v1/sessions/${enc(id)}`, {}),
   sendTo: (session, text) => request("POST", `/api/v1/sessions/${enc(session)}/messages`, withTime(text)),
@@ -73,16 +84,32 @@ export const api = {
   setAutoApprove: (enabled, version) => version === undefined && !enabled
     ? request("PUT", "/api/v1/settings", { auto_approve: false })
     : request("PUT", "/api/v1/settings/auto-approve", { enabled, expected_version: version }),
-  schedules: async () => (await request("GET", "/api/v1/schedules")).schedules,
+  schedules: async (agent) => (await request("GET", `/api/v1/schedules${agentParam(agent)}`)).schedules,
   deleteSchedule: (id) => request("DELETE", `/api/v1/schedules/${enc(id)}`, {}),
   pauseSchedule: (id, paused) => request("POST", `/api/v1/schedules/${enc(id)}/${paused ? "pause" : "resume"}`, {}),
   // The model providers' keys (agentd 0.20.0): the value goes once, never back.
   saveModelKey: (provider, value) => request("PUT", `/api/v1/model-keys/${enc(provider)}`, { value }),
   deleteModelKey: (provider) => request("DELETE", `/api/v1/model-keys/${enc(provider)}`, {}),
-  secrets: async () => (await request("GET", "/api/v1/secrets")).secrets,
-  saveSecret: (name, value, label, approval) =>
-    request("PUT", `/api/v1/secrets/${enc(name)}`, { value, label, ...(approval ? { approval } : {}) }),
-  deleteSecret: (name) => request("DELETE", `/api/v1/secrets/${enc(name)}`, {}),
+  secrets: async (agent) => (await request("GET", `/api/v1/secrets${agentParam(agent)}`)).secrets,
+  // A key a card asked for is that card's agent's, whatever `agent` says.
+  saveSecret: (name, value, label, approval, agent) =>
+    request("PUT", `/api/v1/secrets/${enc(name)}${agentParam(agent)}`, { value, label, ...(approval ? { approval } : {}) }),
+  deleteSecret: (name, agent) => request("DELETE", `/api/v1/secrets/${enc(name)}${agentParam(agent)}`, {}),
+  // Agents the person makes (docs/project-agents.md, agentd 0.29): 404 on an
+  // older desktop. `browser`: whether each one's Chrome answers, too.
+  agents: (browser) => request("GET", `/api/v1/agents${browser ? "?browser=1" : ""}`),
+  getAgent: (id) => request("GET", `/api/v1/agents/${enc(id)}`),
+  createAgent: (agent) => request("POST", "/api/v1/agents", agent),
+  updateAgent: (id, change) => request("PATCH", `/api/v1/agents/${enc(id)}`, change),
+  // `confirm`: its name, as the person typed it.
+  deleteAgent: (id, confirm) => request("DELETE", `/api/v1/agents/${enc(id)}`, { confirm }),
+  agentBrowserFront: (id) => request("POST", `/api/v1/agents/${enc(id)}/browser/front`, {}),
+  // Take over: the conversation's own Chrome (its agent's) and tab in front,
+  // the tab an Action needed card kept if `action` says which.
+  sessionBrowserFront: (session, action) =>
+    request("POST", `/api/v1/sessions/${enc(session)}/browser/front`, action ? { action } : {}),
+  // Every agent's open cards.
+  pending: async () => (await request("GET", "/api/v1/pending")).cards,
   // Notifications (Web Push): the desktop's key, and the devices it notifies.
   push: () => request("GET", "/api/v1/push"),
   subscribePush: (subscription) => request("POST", "/api/v1/push/subscriptions", subscription),

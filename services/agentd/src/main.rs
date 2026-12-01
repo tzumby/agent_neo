@@ -3,6 +3,7 @@
 
 mod access;
 mod agent;
+mod agents;
 mod api;
 mod apns;
 mod browser;

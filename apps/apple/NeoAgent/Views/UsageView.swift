@@ -47,6 +47,17 @@ struct UsageView: View {
                 }
             }
         }
+        if !usage.agentsWorthShowing.isEmpty {
+            Section("By agent") {
+                ForEach(usage.agentsWorthShowing) { agent in
+                    CostRow(
+                        title: agent.isMain ? "Main agent" : agent.name ?? "Deleted agent",
+                        detail: [Self.runs(agent.runs), agent.today > 0 ? "\(Money.text(agent.today)) today" : nil]
+                            .compactMap { $0 }.joined(separator: " · "),
+                        cost: agent.cost, total: total)
+                }
+            }
+        }
         if !usage.byModel.isEmpty {
             Section("By model") {
                 ForEach(usage.byModel) { model in

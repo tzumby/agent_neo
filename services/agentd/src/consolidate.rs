@@ -58,7 +58,6 @@ const DECAY_AFTER_DAYS: i64 = 60;
 const EXPIRE_AFTER_DAYS: i64 = 180;
 /// Work-log entries expire after a year unless the user pinned them (set a date).
 const WORK_LOG_DAYS: i64 = 365;
-const AGENT: &str = "main";
 pub const DEFAULT_MODEL: &str = "zai-org/GLM-5.3-Flash";
 /// The reply's limit, thinking included: GLM thinks before it answers, and
 /// thinking about 20 tasks used up 4,096 tokens on the dev desktop, leaving no
@@ -122,7 +121,9 @@ pub fn daily_cap(store: &Store) -> f64 {
         .unwrap_or(DEFAULT_DAILY_CAP_USD)
 }
 
-const ELIGIBLE_RUNS: &str = "kind = 'task' AND agent = 'main' AND schedule IS NULL
+/// An agent's finished chat tasks not consolidated yet (`agent` is the
+/// query's first parameter): each agent's memory is tidied on its own.
+const ELIGIBLE_RUNS: &str = "kind = 'task' AND agent = ?1 AND schedule IS NULL
     AND memory_consolidated = 0 AND status NOT IN ('running', 'waiting', 'queued', 'cancelled')";
 
 /// A finished task to consolidate.
@@ -146,16 +147,17 @@ impl Run {
     }
 }
 
-/// Finished tasks that still need consolidation, oldest first. A parked task
-/// becomes eligible when it finishes, independently of later tasks.
-pub fn batch(store: &Store) -> Result<Vec<Run>> {
+/// An agent's finished tasks that still need consolidation, oldest first. A
+/// parked task becomes eligible when it finishes, independently of later
+/// tasks.
+pub fn batch(store: &Store, owner: &str) -> Result<Vec<Run>> {
     store.read(|conn| {
         let mut stmt = conn.prepare(&format!(
             "SELECT id, started, request, COALESCE(answer, ''), status, schedule, cost, acted FROM runs
-             WHERE {ELIGIBLE_RUNS} ORDER BY rowid LIMIT ?1"
+             WHERE {ELIGIBLE_RUNS} ORDER BY rowid LIMIT ?2"
         ))?;
         let rows = stmt
-            .query_map(params![MAX_BATCH], |r| {
+            .query_map(params![owner, MAX_BATCH], |r| {
                 Ok(Run {
                     id: r.get(0)?,
                     started: r.get(1)?,
@@ -172,21 +174,29 @@ pub fn batch(store: &Store) -> Result<Vec<Run>> {
     })
 }
 
-/// How many finished tasks wait for consolidation (at most a batch).
-fn waiting(store: &Store) -> i64 {
-    batch(store).map_or(0, |runs| runs.len() as i64)
+/// How many of an agent's finished tasks wait for consolidation (at most a
+/// batch).
+fn waiting(store: &Store, owner: &str) -> i64 {
+    batch(store, owner).map_or(0, |runs| runs.len() as i64)
 }
 
 /// After a batch of `taken` tasks: whether a full one left more behind.
-fn more_waiting(store: &Store, taken: usize) -> bool {
-    taken as i64 >= MAX_BATCH && waiting(store) > 0
+fn more_waiting(store: &Store, owner: &str, taken: usize) -> bool {
+    taken as i64 >= MAX_BATCH && waiting(store, owner) > 0
 }
 
-/// Enqueues consolidation in the transaction that finishes an eligible run.
+/// Enqueues consolidation of the run's agent's memory in the transaction
+/// that finishes an eligible run (the effect's key is the agent).
 pub(crate) fn enqueue_after_run(tx: &Transaction, run: &str) -> Result<()> {
+    let owner: String = tx
+        .query_row("SELECT agent FROM runs WHERE id = ?1", params![run], |row| {
+            row.get(0)
+        })
+        .optional()?
+        .unwrap_or_else(|| crate::store::MAIN.to_string());
     let waiting: i64 = tx.query_row(
-        &format!("SELECT COUNT(*) FROM (SELECT 1 FROM runs WHERE {ELIGIBLE_RUNS} LIMIT ?1)"),
-        params![MAX_BATCH],
+        &format!("SELECT COUNT(*) FROM (SELECT 1 FROM runs WHERE {ELIGIBLE_RUNS} LIMIT ?2)"),
+        params![owner, MAX_BATCH],
         |row| row.get(0),
     )?;
     let now = memory::unix_now();
@@ -195,15 +205,24 @@ pub(crate) fn enqueue_after_run(tx: &Transaction, run: &str) -> Result<()> {
     } else {
         now + DELAY_SECS
     };
-    crate::store::enqueue_effect(tx, "consolidate", AGENT, &json!({"run": run}), due)
+    crate::store::enqueue_effect(tx, "consolidate", &owner, &json!({"run": run}), due)
 }
 
-/// Picks up eligible tasks from upgrades or interrupted earlier versions.
+/// Picks up eligible tasks from upgrades or interrupted earlier versions,
+/// every agent's.
 pub(crate) fn recover(agent: &Agent) -> Result<()> {
-    if agent.cfg.memory_v2 && mode(&agent.store) == Mode::Auto && !batch(&agent.store)?.is_empty() {
-        agent
-            .store
-            .ensure_effect("consolidate", AGENT, &json!({}), memory::unix_now() + DELAY_SECS)?;
+    if !agent.cfg.memory_v2 || mode(&agent.store) != Mode::Auto {
+        return Ok(());
+    }
+    for owner in agent.store.agents()? {
+        if !batch(&agent.store, &owner.id)?.is_empty() {
+            agent.store.ensure_effect(
+                "consolidate",
+                &owner.id,
+                &json!({}),
+                memory::unix_now() + DELAY_SECS,
+            )?;
+        }
     }
     Ok(())
 }
@@ -263,8 +282,8 @@ pub struct Applied {
     pub rejected: usize,
 }
 
-fn active(tx: &Transaction, id: i64) -> Result<Option<Item>> {
-    Ok(memory::get(tx, id)?.filter(|item| {
+fn active(tx: &Transaction, owner: &str, id: i64) -> Result<Option<Item>> {
+    Ok(memory::get(tx, owner, id)?.filter(|item| {
         item.status == "active" && item.valid_until.is_none_or(|until| until > memory::unix_now())
     }))
 }
@@ -272,6 +291,7 @@ fn active(tx: &Transaction, id: i64) -> Result<Option<Item>> {
 /// Inserts a consolidator memory (a work-log entry) and records it.
 fn insert(
     tx: &Transaction,
+    owner: &str,
     actor: &Actor,
     kind: &str,
     text: &str,
@@ -284,7 +304,7 @@ fn insert(
              VALUES (?1, ?2, 0, ?3, 'active', 'agent_inferred', ?4, ?5, ?6)
              RETURNING {ITEM_COLUMNS}"
         ),
-        params![AGENT, text, kind, source_run, source_schedule, memory::unix_now()],
+        params![owner, text, kind, source_run, source_schedule, memory::unix_now()],
         Item::from_row,
     )?;
     memory::record(tx, item.id, actor, "create", None, Some(item.snapshot()))?;
@@ -297,6 +317,7 @@ fn insert(
 #[allow(clippy::too_many_arguments)]
 pub fn apply(
     store: &Store,
+    owner: &str,
     keys: &Secrets,
     run_id: &str,
     runs: &[Run],
@@ -306,7 +327,7 @@ pub fn apply(
     let actor = Actor::Consolidator { run: run_id };
     let mut done = Applied::default();
     store.transact(|tx| {
-        let mut active_items = memory::active_count(tx)?;
+        let mut active_items = memory::active_count(tx, owner)?;
         // Work log: one entry per task of this batch that changed something.
         let mut logged: HashSet<String> = HashSet::new();
         for entry in &output.work_log {
@@ -331,7 +352,7 @@ pub fn apply(
                 done.rejected += 1;
                 continue;
             }
-            insert(tx, &actor, "work_log", text, Some(&run.id), run.schedule)?;
+            insert(tx, owner, &actor, "work_log", text, Some(&run.id), run.schedule)?;
             active_items += 1;
             done.saved += 1;
         }
@@ -347,7 +368,7 @@ pub fn apply(
             let mut items = Vec::new();
             let mut ids = HashSet::new();
             for id in std::iter::once(merge.keep).chain(merge.drop.iter().copied()) {
-                match active(tx, id)? {
+                match active(tx, owner, id)? {
                     Some(item) if matches!(item.kind.as_str(), "fact" | "work_log") && ids.insert(id) => {
                         items.push(item)
                     }
@@ -376,7 +397,7 @@ pub fn apply(
                     "UPDATE memory SET text = ?2, version = version + 1, updated = ?3 WHERE id = ?1",
                     params![keep.id, text, memory::unix_now()],
                 )?;
-                let after = memory::get(tx, keep.id)?.map(|i| i.snapshot());
+                let after = memory::get(tx, owner, keep.id)?.map(|i| i.snapshot());
                 memory::record(tx, keep.id, &actor, "merge", Some(before), after)?;
             }
             for dropped in &items[1..] {
@@ -387,7 +408,7 @@ pub fn apply(
 
         // Expiries: no longer true (never what the user stated).
         for &id in &output.expire {
-            let Some(item) = active(tx, id)?
+            let Some(item) = active(tx, owner, id)?
                 .filter(|i| matches!(i.kind.as_str(), "fact" | "work_log") && i.trust == "agent_inferred")
             else {
                 done.rejected += 1;
@@ -401,7 +422,7 @@ pub fn apply(
             done.expired += 1;
         }
 
-        done.expired += decay(tx, &actor, memory::unix_now())?;
+        done.expired += decay(tx, owner, &actor, memory::unix_now())?;
         for run in runs {
             tx.execute(
                 "UPDATE runs SET memory_consolidated = 1 WHERE id = ?1",
@@ -409,7 +430,7 @@ pub fn apply(
             )?;
         }
         if let Some((model, cost)) = accounting {
-            record_run(tx, run_id, model, "done", Some(cost), &done, runs.len())?;
+            record_run(tx, owner, run_id, model, "done", Some(cost), &done, runs.len())?;
         }
         Ok(())
     })?;
@@ -438,7 +459,7 @@ fn worth_a_call(store: &Store, runs: &[Run]) -> Result<bool> {
 /// Decay and expiry without a model: past `valid_until`; facts long not
 /// recalled lose importance and, when unimportant, expire; work-log entries
 /// older than a year expire unless pinned. Returns how many expired.
-pub fn decay(tx: &Transaction, actor: &Actor, now: i64) -> Result<usize> {
+pub fn decay(tx: &Transaction, owner: &str, actor: &Actor, now: i64) -> Result<usize> {
     let mut stmt = tx.prepare(&format!(
         "SELECT {ITEM_COLUMNS} FROM memory WHERE agent = ?1 AND status = 'active' AND (
            (valid_until IS NOT NULL AND valid_until <= ?2)
@@ -450,7 +471,7 @@ pub fn decay(tx: &Transaction, actor: &Actor, now: i64) -> Result<usize> {
     let expiring: Vec<Item> = stmt
         .query_map(
             params![
-                AGENT,
+                owner,
                 now,
                 now - EXPIRE_AFTER_DAYS * DAY,
                 now - WORK_LOG_DAYS * DAY
@@ -471,14 +492,16 @@ pub fn decay(tx: &Transaction, actor: &Actor, now: i64) -> Result<usize> {
         "UPDATE memory SET importance = MAX(0.1, importance * 0.9)
          WHERE agent = ?1 AND status = 'active' AND kind = 'fact' AND trust = 'agent_inferred'
            AND importance > 0.1 AND COALESCE(last_recalled, updated, 0) < ?2",
-        params![AGENT, now - DECAY_AFTER_DAYS * DAY],
+        params![owner, now - DECAY_AFTER_DAYS * DAY],
     )?;
     Ok(expiring.len())
 }
 
 /// The consolidation's own `runs` row: its model, cost and counts.
+#[allow(clippy::too_many_arguments)]
 fn record_run(
     tx: &Transaction,
+    owner: &str,
     run_id: &str,
     model: &str,
     status: &str,
@@ -487,15 +510,16 @@ fn record_run(
     tasks: usize,
 ) -> Result<()> {
     tx.execute(
-        "INSERT INTO runs (id, kind, status, request, model, steps, cost, answer)
-         VALUES (?1, 'consolidation', ?2, ?3, ?4, 1, ?5, ?6)",
+        "INSERT INTO runs (id, kind, status, request, model, steps, cost, answer, agent)
+         VALUES (?1, 'consolidation', ?2, ?3, ?4, 1, ?5, ?6, ?7)",
         params![
             run_id,
             status,
             format!("consolidate {tasks} tasks"),
             model,
             cost,
-            serde_json::to_string(applied)?
+            serde_json::to_string(applied)?,
+            owner
         ],
     )?;
     Ok(())
@@ -533,7 +557,9 @@ pub fn stats(store: &Store, model: &str) -> Value {
     json!({
         "mode": mode(store).name(), "model": model, "daily_cap_usd": daily_cap(store),
         "month_cost": (month_cost * 1e6).round() / 1e6, "last_run": last,
-        "waiting_tasks": batch(store).map_or(0, |runs| runs.len()),
+        "waiting_tasks": store.agents().unwrap_or_default().iter()
+            .map(|owner| batch(store, &owner.id).map_or(0, |runs| runs.len()))
+            .sum::<usize>(),
     })
 }
 
@@ -579,7 +605,7 @@ fn clip(text: &str, max: usize) -> String {
 
 /// What the model is given: the tasks, then what's already remembered (facts
 /// and work log most recently recalled first, capped).
-pub fn prompt(store: &Store, runs: &[Run]) -> Result<String> {
+pub fn prompt(store: &Store, owner: &str, runs: &[Run]) -> Result<String> {
     let mut text = String::from("Tasks finished since the last consolidation:\n");
     for run in runs {
         let changed = if run.changed_something() {
@@ -603,7 +629,7 @@ pub fn prompt(store: &Store, runs: &[Run]) -> Result<String> {
              ORDER BY COALESCE(last_recalled, 0) DESC, id DESC"
         ))?;
         Ok(stmt
-            .query_map(params![AGENT, memory::unix_now()], Item::from_row)?
+            .query_map(params![owner, memory::unix_now()], Item::from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     })?;
     text.push_str("\nAlready remembered. Facts and work log:\n");
@@ -626,9 +652,13 @@ pub fn prompt(store: &Store, runs: &[Run]) -> Result<String> {
     Ok(text)
 }
 
-/// The `consolidate` effect.
-pub async fn run(agent: &Agent) -> Outcome {
+/// The `consolidate` effect: `owner`'s memory, the effect's key.
+pub async fn run(agent: &Agent, owner: &str) -> Outcome {
     let store = &agent.store;
+    // A deleted agent's memory is gone.
+    if !matches!(store.agent(owner), Ok(Some(row)) if row.deleted.is_none()) {
+        return Outcome::Done;
+    }
     let mode = mode(store);
     if !agent.cfg.memory_v2 || mode == Mode::Off {
         return Outcome::Done;
@@ -638,7 +668,7 @@ pub async fn run(agent: &Agent) -> Outcome {
     if agent.is_working() {
         return Outcome::Later(Duration::from_secs(60));
     }
-    let runs = match batch(store) {
+    let runs = match batch(store, owner) {
         Ok(runs) => runs,
         Err(err) => return Outcome::Failed(format!("{err:#}")),
     };
@@ -654,6 +684,7 @@ pub async fn run(agent: &Agent) -> Outcome {
         let accounting = (!runs.is_empty()).then_some(("none", 0.0));
         let result = apply(
             store,
+            owner,
             &agent.secrets,
             &run_id,
             &runs,
@@ -661,7 +692,7 @@ pub async fn run(agent: &Agent) -> Outcome {
             accounting,
         );
         return match result {
-            Ok(_) if more_waiting(store, runs.len()) => Outcome::Later(NEXT_BATCH),
+            Ok(_) if more_waiting(store, owner, runs.len()) => Outcome::Later(NEXT_BATCH),
             Ok(_) => Outcome::Done,
             Err(err) => Outcome::Failed(format!("{err:#}")),
         };
@@ -677,7 +708,7 @@ pub async fn run(agent: &Agent) -> Outcome {
         tracing::info!("memory consolidation postponed: the monthly budget is used up");
         return Outcome::Later(Duration::from_secs(600));
     }
-    let user = match prompt(store, &runs) {
+    let user = match prompt(store, owner, &runs) {
         Ok(text) => text,
         Err(err) => return Outcome::Failed(format!("{err:#}")),
     };
@@ -741,13 +772,24 @@ pub async fn run(agent: &Agent) -> Outcome {
     };
     let Some(output) = output else {
         let failed = Applied::default();
-        let _ =
-            store.transact(|tx| record_run(tx, &run_id, &model, "error", Some(cost), &failed, runs.len()));
+        let _ = store.transact(|tx| {
+            record_run(
+                tx,
+                owner,
+                &run_id,
+                &model,
+                "error",
+                Some(cost),
+                &failed,
+                runs.len(),
+            )
+        });
         tokens(store);
         return Outcome::Failed(format!("the model's answer wasn't valid twice: {problem}"));
     };
     match apply(
         store,
+        owner,
         &agent.secrets,
         &run_id,
         &runs,
@@ -773,7 +815,7 @@ pub async fn run(agent: &Agent) -> Outcome {
                     "expired": applied.expired, "cost": cost,
                 }),
             );
-            if more_waiting(store, runs.len()) {
+            if more_waiting(store, owner, runs.len()) {
                 Outcome::Later(NEXT_BATCH)
             } else {
                 Outcome::Done
@@ -786,6 +828,8 @@ pub async fn run(agent: &Agent) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::store::MAIN;
     use std::path::Path;
 
     fn setup() -> (Store, Secrets) {
@@ -858,9 +902,9 @@ mod tests {
     }
 
     fn go(store: &Store, keys: &Secrets, json: &str) -> Applied {
-        let runs = batch(store).unwrap();
+        let runs = batch(store, MAIN).unwrap();
         let output = parse(json).unwrap();
-        apply(store, keys, "c1", &runs, &output, Some(("m", 0.002))).unwrap()
+        apply(store, MAIN, keys, "c1", &runs, &output, Some(("m", 0.002))).unwrap()
     }
 
     #[test]
@@ -871,15 +915,15 @@ mod tests {
         task(&store, "t3", "done", Some(4));
         task(&store, "t4", "waiting", None);
         task(&store, "t5", "done", None);
-        let runs = batch(&store).unwrap();
+        let runs = batch(&store, MAIN).unwrap();
         assert_eq!(
             runs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
             ["t1", "t5"]
         );
-        apply(&store, &_keys, "c1", &runs, &Output::default(), None).unwrap();
+        apply(&store, MAIN, &_keys, "c1", &runs, &Output::default(), None).unwrap();
         store.finish_run("t4", "done", 2, None, "done").unwrap();
         assert_eq!(
-            batch(&store)
+            batch(&store, MAIN)
                 .unwrap()
                 .into_iter()
                 .map(|run| run.id)
@@ -894,16 +938,16 @@ mod tests {
         for i in 0..13 {
             task(&store, &format!("t{i:02}"), "done", None);
         }
-        let runs = batch(&store).unwrap();
+        let runs = batch(&store, MAIN).unwrap();
         assert_eq!(runs.len() as i64, MAX_BATCH);
         assert_eq!(runs.last().unwrap().id, "t09");
         // Consolidated up to t09: three wait, so the effect runs again soon.
-        apply(&store, &keys, "c1", &runs, &Output::default(), None).unwrap();
-        assert!(more_waiting(&store, runs.len()));
-        let rest = batch(&store).unwrap();
+        apply(&store, MAIN, &keys, "c1", &runs, &Output::default(), None).unwrap();
+        assert!(more_waiting(&store, MAIN, runs.len()));
+        let rest = batch(&store, MAIN).unwrap();
         assert_eq!(rest.len(), 3);
         // A batch that wasn't full took everything there was.
-        assert!(!more_waiting(&store, rest.len()));
+        assert!(!more_waiting(&store, MAIN, rest.len()));
     }
 
     #[test]
@@ -961,7 +1005,7 @@ mod tests {
             ]
         );
         // A second batch finds nothing once the runs are marked complete.
-        assert!(batch(&store).unwrap().is_empty());
+        assert!(batch(&store, MAIN).unwrap().is_empty());
         let cost: Option<f64> = store
             .read(|conn| {
                 Ok(
@@ -979,7 +1023,7 @@ mod tests {
         let (store, _keys) = setup();
         task(&store, "t1", "done", None);
         set_acted(&store, "t1", Some(0));
-        let runs = batch(&store).unwrap();
+        let runs = batch(&store, MAIN).unwrap();
         assert!(!worth_a_call(&store, &runs).unwrap());
         // …unless the task saved a memory, which may duplicate another.
         store
@@ -1059,7 +1103,7 @@ mod tests {
             cost: None,
             acted: Some(true),
         }];
-        let again = apply(&store, &keys, "c2", &runs, &parse(json).unwrap(), None).unwrap();
+        let again = apply(&store, MAIN, &keys, "c2", &runs, &parse(json).unwrap(), None).unwrap();
         assert_eq!(again.saved, 0);
         assert_eq!(rows(&store, "kind = 'work_log'").len(), 1);
     }
@@ -1121,7 +1165,7 @@ mod tests {
         };
         let decaying_version = version_of(ids[2]);
         let expired = store
-            .transact(|tx| decay(tx, &Actor::Consolidator { run: "c1" }, now))
+            .transact(|tx| decay(tx, MAIN, &Actor::Consolidator { run: "c1" }, now))
             .unwrap();
         assert_eq!(expired, 3);
         // A decay-only change keeps the edit token: an edit started before it still applies.
@@ -1129,6 +1173,7 @@ mod tests {
         assert!(matches!(
             memory::edit(
                 &store,
+                MAIN,
                 &keys,
                 Actor::User { login: None },
                 ids[2],

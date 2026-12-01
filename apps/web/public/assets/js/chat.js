@@ -6,6 +6,7 @@
 // person scrolls up, without moving what's on screen. Another conversation
 // starts over, at its end.
 
+import { chatHash } from "./conversations.js";
 import { findKey } from "./keys.js";
 import { modelName } from "./usage.js";
 import { keyLabel, modelKeyForm, savedWords } from "./modelkeys.js";
@@ -13,7 +14,7 @@ import { parse, render, safeHref } from "./markdown.js";
 import { busyButton, fill, h, icon, time, when } from "./dom.js";
 import {
   PLAN_MAX_STEPS, PLAN_NOTE_LENGTH, PLAN_STEP_LENGTH, andList, appStepWords, clickTarget, coveredWords, duration, megabytes,
-  planAnswer, planCovers, planPhrases, planProblem, rowKey, stepNeeds, withoutNeed, workingFor,
+  jobState, planAnswer, planCovers, planPhrases, planProblem, rowKey, stepNeeds, withoutNeed, workingFor,
 } from "./timeline.js";
 
 export function mountChat(store, view, { openDesktop, openKeys }) {
@@ -104,6 +105,8 @@ export function mountChat(store, view, { openDesktop, openKeys }) {
     updateWorking();
     // Suggestions only where they can be sent: not in an archived conversation.
     empty.hidden = items.length > 0 || queued.length > 0 || store.busy || store.currentSession?.archived === true;
+    const named = store.agent !== "main" ? store.currentAgent : null;
+    empty.querySelector("h2").textContent = named ? `What should ${named.name} do?` : "What should your agent do?";
     older.hidden = !store.hasOlder;
 
     // An empty chat holds the suggestions: it reads from its top.
@@ -143,12 +146,17 @@ export function mountChat(store, view, { openDesktop, openKeys }) {
     checkOlder();
   }, { root: scroll, rootMargin: "200px 0px 0px 0px" }).observe(older);
 
-  /** "Working · 24 min" beside the dots (nothing under a minute). */
+  /**
+   * "Working · 24 min" beside the dots (nothing under a minute), or "Waiting
+   * for Research" while the task waits on one of the person's agents.
+   */
   function updateWorking() {
     const since = store.busy && !store.stopping ? workingFor(store.timeline.workingSince) : "";
-    workingTime.textContent = since ? `Working · ${since}` : "";
-    workingTime.hidden = !since;
-    working.setAttribute("aria-label", store.stopping ? "Stopping" : since ? `Working for ${since}` : "Working");
+    const waiting = store.busy && !store.stopping ? store.waitingFor : null;
+    const doing = waiting ? `Waiting for ${waiting.name}` : "Working";
+    workingTime.textContent = since ? `${doing} · ${since}` : waiting ? doing : "";
+    workingTime.hidden = !workingTime.textContent;
+    working.setAttribute("aria-label", store.stopping ? "Stopping" : since ? `${doing} for ${since}` : doing);
   }
   setInterval(() => {
     if (store.busy) updateWorking();
@@ -187,6 +195,11 @@ export function mountChat(store, view, { openDesktop, openKeys }) {
 function renderRow(item, ctx) {
   switch (item.type) {
     case "user":
+      // A job's message: the main agent's, not the person's (docs/project-agents.md).
+      if (item.fromMain) {
+        return h("li", { class: "row row-user row-from-main" },
+          h("p", { class: "from-main" }, "From the main agent"), h("div", { class: "bubble" }, item.text));
+      }
       return h("li", { class: "row row-user" }, h("div", { class: "bubble" }, item.text));
     case "assistant":
       return h("li", { class: "row row-agent" }, answer(item.text));
@@ -202,6 +215,8 @@ function renderRow(item, ctx) {
       return h("li", { class: "row row-card" }, actionCard(item, ctx));
     case "covered":
       return h("li", { class: "row row-covered" }, coveredRow(item));
+    case "job":
+      return h("li", { class: "row row-job" }, jobRow(item));
     default:
       return h("li", { class: "row" });
   }
@@ -365,7 +380,8 @@ function planCard(card, ctx) {
     const phrases = planPhrases(planCovers(p.covers, steps), p.domains);
     if (phrases.length) {
       const said = phrases.flatMap((phrase, i) => [i ? " · " : "", phrase.lead,
-        andList(phrase.items, (item) => (phrase.code ? h("code", null, item) : item))]);
+        andList(phrase.items, (item) => (phrase.code ? h("code", null, item) : item)),
+        phrase.also?.length ? [" (letting it ", andList(phrase.also), " for that job)"] : ""]);
       fill(summary,
         h("p", null, "For this task, it won't ask again before: ", said, "."),
         h("p", { class: "muted" }, "Anything else still asks you."));
@@ -394,9 +410,11 @@ function planCard(card, ctx) {
     } : null);
     const n = h("span", { class: "app-step-n" }, String(index + 1));
     const done = step.status === "done" ? h("span", { class: "visually-hidden" }, "Done: ") : null;
+    // A step for one of the person's agents: its site and commands are that agent's.
+    const forAgent = step.agent ? h("span", { class: "plan-agent" }, icon("chats"), `For ${step.agent}`) : null;
     if (!editable) {
       return h("li", { class: `plan-edit-step is-fixed is-${step.status.replace("_", "-")}` }, n,
-        h("p", { class: "card-text" }, done, step.step), chips);
+        h("p", { class: "card-text" }, done, step.step), forAgent, chips);
     }
     const input = h("input", {
       class: "field plan-edit-text", type: "text", value: step.step, maxlength: PLAN_STEP_LENGTH,
@@ -417,7 +435,7 @@ function planCard(card, ctx) {
       change(next);
       draw(focusIn(index + by, `[aria-label="${by < 0 ? "Move up" : "Move down"}"]`));
     };
-    return h("li", { class: `plan-edit-step is-${step.status.replace("_", "-")}` }, n, input, chips,
+    return h("li", { class: `plan-edit-step is-${step.status.replace("_", "-")}` }, n, input, forAgent, chips,
       h("div", { class: "plan-tools" },
         tool("up", "Move up", index === 0, () => move(-1)),
         tool("down", "Move down", index === steps.length - 1, () => move(1)),
@@ -458,9 +476,10 @@ function planCard(card, ctx) {
 function coveredRow(item) {
   const words = coveredWords(item);
   const where = words.where ? ` · ${words.where}` : "";
-  const title = `Under your plan${where} — ${words.what}`;
+  const under = item.allowance ? `Allowed for ${item.allowedFor || "this agent"}` : "Under your plan";
+  const title = `${under}${where} — ${words.what}`;
   const line = [h("span", { class: "covered-mark", "aria-hidden": "true" }, "✓"),
-    h("span", { class: "covered-line" }, "Under your plan", where, " — ", words.code ? h("code", null, words.what) : words.what)];
+    h("span", { class: "covered-line" }, under, where, " — ", words.code ? h("code", null, words.what) : words.what)];
   if (!words.more) return h("p", { class: "covered", title }, line);
   return h("details", { class: "covered" },
     h("summary", { title }, line, icon("next", "icon covered-more")),
@@ -484,7 +503,17 @@ function coveredDetails(item) {
     ];
   }
   if (item.kind === "install") return h("p", { class: "muted mono card-value" }, item.install.name);
+  if (item.agentMsg) return h("blockquote", { class: "card-quote" }, item.agentMsg.message);
   return h("pre", { class: "covered-command" }, h("code", null, item.command));
+}
+
+/** A job the main agent gave one of the person's agents: a line that opens it. */
+function jobRow(item) {
+  const first = item.message.split("\n")[0];
+  return h("a", { class: "job-row", href: chatHash(item.job), title: item.message },
+    icon("chats"),
+    h("span", { class: "job-line" }, h("strong", null, `Asked ${item.name}`), jobState(item), ": ", first),
+    icon("next", "icon job-open"));
 }
 
 // --- Cards -----------------------------------------------------------------------
@@ -561,6 +590,7 @@ function approvalCard(card, ctx) {
   if (card.kind === "secret") return secretCard(card, ctx);
   if (card.kind === "access") return accessCard(card, ctx);
   if (card.kind === "stuck") return stuckCard(card, ctx);
+  if (card.kind === "agent") return agentCard(card, ctx);
   const command = h("pre", null, h("code", null, card.command));
   const edit = textEdit(card, card.command, "The command", command, { code: true });
   return h("section", { class: "card card-needs", "aria-label": "Needs your OK" },
@@ -761,6 +791,27 @@ function scheduleCard(card, ctx) {
     answerButtons(card, ctx, edit));
 }
 
+// The main agent messaging one of the person's agents (docs/project-agents.md
+// §7): after it read outside content, or passing something along. The message
+// can be edited; "Allow for this task" lets its next ones to that agent through.
+function agentCard(card, ctx) {
+  const m = card.agentMsg;
+  const quote = h("blockquote", { class: "card-quote" }, m.message);
+  const edit = textEdit(card, m.message, "The message", quote);
+  const passes = [...m.pass.sites.map((site) => `click, type and press keys on ${site}`),
+    m.pass.commands ? "run commands that would ask" : null].filter(Boolean);
+  const title = m.job ? `Follow up with ${m.name}?` : `Give ${m.name} this job?`;
+  return h("section", { class: "card card-needs", "aria-label": title },
+    h("p", { class: "card-kicker" }, icon("chats"), "The main agent asks"),
+    h("h3", { class: "card-title" }, title),
+    quote, edit.input,
+    passes.length ? h("div", { class: "card-inset" },
+      h("p", { class: "strong" }, `And lets ${m.name}, for this job only, without asking:`),
+      h("ul", null, passes.map((what) => h("li", null, what)))) : null,
+    card.tainted ? warning("The main agent read web pages or other outside content before this. Check the message is what you asked for: it goes to an agent with its own sign-ins.") : null,
+    answerButtons(card, ctx, edit));
+}
+
 // The supervisor thinks the task is going in circles: carry on, or stop it
 // (it then ends with what's done and what's left). Never answered for you.
 function stuckCard(card, ctx) {
@@ -958,7 +1009,10 @@ function mountComposer(store, view, { openKeys, onSent }) {
     const label = store.stopping ? "Stopping" : queued ? `Stop, and drop ${queuedWords(queued)}` : "Stop";
     stop.setAttribute("aria-label", label);
     stop.title = label;
-    input.placeholder = busy && !older ? "Queue a message for after this" : "Ask your agent";
+    // An agent the person made goes by its name (docs/project-agents.md).
+    const agent = store.agent !== "main" ? store.currentAgent : null;
+    input.placeholder = busy && !older ? "Queue a message for after this" : agent ? `Ask ${agent.name}` : "Ask your agent";
+    input.setAttribute("aria-label", agent ? `Message to ${agent.name}` : "Message to your agent");
     // An archived conversation takes no messages until it's back in the list.
     const archived = store.currentSession?.archived === true;
     archivedNote.hidden = !archived;

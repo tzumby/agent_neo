@@ -45,13 +45,27 @@ struct AgentDot: View {
     }
 }
 
-/// agentd's colours to pick from, as dots; the one picked ringed.
+/// agentd's colours to pick from, as dots; the one picked ringed. One row
+/// where it fits (a Mac sheet); two on an iPhone, whose form row is narrower
+/// than twelve dots and would cut off the first and last.
 struct AgentColorPicker: View {
     @Binding var selection: String
 
     var body: some View {
+        let colors = AgentInfo.colors
+        let half = (colors.count + 1) / 2
+        ViewThatFits(in: .horizontal) {
+            row(colors)
+            VStack(alignment: .leading, spacing: 8) {
+                row(Array(colors.prefix(half)))
+                row(Array(colors.dropFirst(half)))
+            }
+        }
+    }
+
+    private func row(_ colors: [String]) -> some View {
         HStack(spacing: 8) {
-            ForEach(AgentInfo.colors, id: \.self) { color in
+            ForEach(colors, id: \.self) { color in
                 Button {
                     selection = color
                 } label: {

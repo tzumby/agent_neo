@@ -8,9 +8,9 @@ import SwiftUI
 /// CHAT_PREVIEW_URL=http://127.0.0.1:8899 (through simctl: SIMCTL_CHILD_CHAT_PREVIEW_URL),
 /// PREVIEW_SESSION=<id> to open that conversation, and PREVIEW_SCREEN=
 /// conversations, archived, usage (usage-end: its lower half; usage-budget:
-/// its budget section, PREVIEW_WIDTH points wide), memory, settings,
-/// schedules or keys for that screen, PREVIEW_DRAFT=<text> to type in the
-/// composer (screenshots).
+/// its budget section, PREVIEW_WIDTH points wide), agent (the first agent's
+/// page), new-agent, memory, settings, schedules or keys for that screen,
+/// PREVIEW_DRAFT=<text> to type in the composer (screenshots).
 struct ChatPreview: View {
     let url: URL
     @State private var store = ChatStore(remembering: ChatPreview.remembered)
@@ -50,6 +50,19 @@ struct ChatPreview: View {
             NavigationStack { MemoryView(client: client) }
         case "settings":
             NavigationStack { SettingsView(store: store, client: client) }
+                .task { await store.run(client: client) }
+        case "agent":
+            // The first agent's page, once the list has come.
+            NavigationStack {
+                if let agent = store.agents.first(where: { !$0.isMain }) {
+                    AgentSheet(agent: agent, store: store, client: client)
+                } else {
+                    ProgressView()
+                }
+            }
+            .task { await store.run(client: client) }
+        case "new-agent":
+            NavigationStack { NewAgentSheet(store: store, client: client) }
                 .task { await store.run(client: client) }
         case "schedules":
             NavigationStack { SchedulesView(client: client) }

@@ -592,11 +592,15 @@ private struct Composer<Leading: View, Trailing: View>: View {
                 #endif
                 .padding(.horizontal, 18)
                 .padding(.top, 15)
+            // Never wider than the composer: on an iPhone a long desktop or
+            // model name (or a large text size) would otherwise widen the
+            // whole chat past the screen's edges. The desktop's name gives
+            // way first, then the model's.
             HStack(spacing: 10) {
                 leading
                 Spacer(minLength: 8)
-                trailing
-                buttons
+                trailing.layoutPriority(1)
+                buttons.layoutPriority(2)
             }
             .padding(.leading, 12)
             .padding(.trailing, 9)
@@ -692,7 +696,7 @@ private struct DesktopMenu: View {
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .fixedSize()
+        .composerLabelSize()
         .accessibilityLabel("\(desktopName): \(connectionText)")
         .help("\(desktopName): \(connectionText)")
     }
@@ -752,7 +756,7 @@ private struct ModelPicker: View {
             .menuStyle(.button)
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
-            .fixedSize()
+            .composerLabelSize()
             .accessibilityLabel("Model: \(ModelName.display(status.settings.model))")
             .help("Model")
         }
@@ -766,6 +770,18 @@ private struct ModelPicker: View {
                     if let problem = await store.updateSettings(model: model, client: client) { store.notice = problem }
                 }
             })
+    }
+}
+
+extension View {
+    /// A composer menu's size: its label's own on the Mac, whose window has
+    /// room; on an iPhone it may shrink (its name truncates) so the row fits.
+    fileprivate func composerLabelSize() -> some View {
+        #if os(macOS)
+            fixedSize()
+        #else
+            fixedSize(horizontal: false, vertical: true)
+        #endif
     }
 }
 

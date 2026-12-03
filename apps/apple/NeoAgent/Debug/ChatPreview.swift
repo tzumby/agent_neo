@@ -10,7 +10,8 @@ import SwiftUI
 /// conversations, archived, usage (usage-end: its lower half; usage-budget:
 /// its budget section, PREVIEW_WIDTH points wide), agent (the first agent's
 /// page), new-agent, memory, settings, schedules or keys for that screen,
-/// PREVIEW_DRAFT=<text> to type in the composer (screenshots).
+/// PREVIEW_DRAFT=<text> to type in the composer, PREVIEW_DESKTOP=<name> for
+/// the desktop's name (screenshots).
 struct ChatPreview: View {
     let url: URL
     @State private var store = ChatStore(remembering: ChatPreview.remembered)
@@ -35,7 +36,9 @@ struct ChatPreview: View {
 
     private var home: DesktopHomeContent {
         DesktopHomeContent(
-            store: store, client: client, desktopName: "neo-agent", endpoint: nil, connectionKey: url.absoluteString)
+            store: store, client: client,
+            desktopName: ProcessInfo.processInfo.environment["PREVIEW_DESKTOP"] ?? "neo-agent", endpoint: nil,
+            connectionKey: url.absoluteString)
     }
 
     var body: some View {

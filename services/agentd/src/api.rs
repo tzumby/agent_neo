@@ -630,6 +630,8 @@ struct AgentPatch {
     purpose: Option<String>,
     /// `{"sites": [...]}`: what it may do without asking (§7.3).
     allowance: Option<Value>,
+    /// The desktop apps it may use, by name: the whole list (§7.5).
+    apps: Option<Vec<String>>,
 }
 
 async fn update_agent(
@@ -643,6 +645,7 @@ async fn update_agent(
         color: body.color,
         purpose: body.purpose,
         allowance: body.allowance,
+        apps: body.apps,
     };
     match agent.update_agent(&id, change, caller(&headers)).await {
         Ok(view) => Json(view).into_response(),

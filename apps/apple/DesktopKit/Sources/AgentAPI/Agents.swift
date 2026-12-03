@@ -26,6 +26,9 @@ public struct AgentInfo: Decodable, Sendable, Equatable, Identifiable, Hashable 
     public let costToday: Double
     /// Sites it may click, type and press keys on without asking (§7.3).
     public let allowedSites: [String]
+    /// The desktop's apps it may use (Slack, say; `AgentList.desktopApps`).
+    /// Empty for the main agent too, which uses every one.
+    public let apps: [String]
 
     /// agentd's colours (agents.rs), in its order.
     public static let colors = [
@@ -42,13 +45,13 @@ public struct AgentInfo: Decodable, Sendable, Equatable, Identifiable, Hashable 
         case homeSession = "home_session"
         case needsYou = "needs_you"
         case costToday = "cost_today"
-        case allowance
+        case allowance, apps
     }
 
     public init(
         id: String, name: String, color: String? = nil, purpose: String = "", homeSession: String,
         state: AgentSession.State = .idle, needsYou: String? = nil, slot: Int? = nil, browser: String? = nil,
-        costToday: Double = 0, allowedSites: [String] = []
+        costToday: Double = 0, allowedSites: [String] = [], apps: [String] = []
     ) {
         self.id = id
         self.name = name
@@ -61,6 +64,7 @@ public struct AgentInfo: Decodable, Sendable, Equatable, Identifiable, Hashable 
         self.browser = browser
         self.costToday = costToday
         self.allowedSites = allowedSites
+        self.apps = apps
     }
 
     public init(from decoder: any Decoder) throws {
@@ -77,6 +81,8 @@ public struct AgentInfo: Decodable, Sendable, Equatable, Identifiable, Hashable 
         costToday = try c.decodeIfPresent(Double.self, forKey: .costToday) ?? 0
         struct Allowance: Decodable { let sites: [String]? }
         allowedSites = (try? c.decodeIfPresent(Allowance.self, forKey: .allowance))??.sites ?? []
+        // null for the main agent; missing from an older agentd.
+        apps = try c.decodeIfPresent([String].self, forKey: .apps) ?? []
     }
 }
 
@@ -94,10 +100,26 @@ public struct AgentList: Decodable, Sendable, Equatable {
 
     public let agents: [AgentInfo]
     public let slots: Slots
+    /// The desktop's apps an agent may be allowed to use (Slack, Mousepad).
+    /// None on a desktop without them, or from an older agentd.
+    public let desktopApps: [String]
 
-    public init(agents: [AgentInfo], slots: Slots) {
+    enum CodingKeys: String, CodingKey {
+        case agents, slots
+        case desktopApps = "desktop_apps"
+    }
+
+    public init(agents: [AgentInfo], slots: Slots, desktopApps: [String] = []) {
         self.agents = agents
         self.slots = slots
+        self.desktopApps = desktopApps
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        agents = try c.decode([AgentInfo].self, forKey: .agents)
+        slots = try c.decode(Slots.self, forKey: .slots)
+        desktopApps = try c.decodeIfPresent([String].self, forKey: .desktopApps) ?? []
     }
 }
 
@@ -185,10 +207,12 @@ extension AgentClient {
         return try await post("/api/v1/agents", body: Body(name: name, color: color, purpose: purpose))
     }
 
-    /// Renames, recolours, rewrites what it's for, or sets the sites it may
-    /// act on without asking (`allowedSites`, §7.3).
+    /// Renames, recolours, rewrites what it's for, sets the sites it may act
+    /// on without asking (`allowedSites`, §7.3), or the desktop apps it may
+    /// use (`apps`: the whole list, in place of the last; 400 for the main agent).
     public func updateAgent(
-        _ id: String, name: String? = nil, color: String? = nil, purpose: String? = nil, allowedSites: [String]? = nil
+        _ id: String, name: String? = nil, color: String? = nil, purpose: String? = nil, allowedSites: [String]? = nil,
+        apps: [String]? = nil
     ) async throws -> AgentInfo {
         struct Allowance: Encodable { let sites: [String] }
         struct Body: Encodable {
@@ -196,10 +220,12 @@ extension AgentClient {
             let color: String?
             let purpose: String?
             let allowance: Allowance?
+            let apps: [String]?
         }
         return try await send(
             "PATCH", "/api/v1/agents/\(id)",
-            body: Body(name: name, color: color, purpose: purpose, allowance: allowedSites.map(Allowance.init)))
+            body: Body(
+                name: name, color: color, purpose: purpose, allowance: allowedSites.map(Allowance.init), apps: apps))
     }
 
     /// Deletes an agent and everything of its. `confirm`: its name, as the

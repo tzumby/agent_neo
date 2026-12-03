@@ -118,6 +118,9 @@ export class Store {
     // ({total, free}). false: a desktop from before agents.
     this.agents = [];
     this.slots = null;
+    // The desktop's apps an agent can be allowed to use ("Slack"); none on
+    // a desktop without native apps, or an older one.
+    this.desktopApps = [];
     this.agentsSupported = null;
     this.agentsTimer = null;
     this.agentsTicket = 0;
@@ -556,6 +559,7 @@ export class Store {
         this.agentsSupported = false;
         this.agents = [];
         this.slots = null;
+        this.desktopApps = [];
         this.changed();
       }
       return;
@@ -565,6 +569,7 @@ export class Store {
     this.agentsSupported = true;
     this.agents = Array.isArray(list?.agents) ? list.agents : [];
     this.slots = list?.slots || null;
+    this.desktopApps = Array.isArray(list?.desktop_apps) ? list.desktop_apps : [];
     // The agent on screen was deleted meanwhile (on another device, or while offline).
     const gone = before.some((a) => a.id === this.agent) && !this.agents.some((a) => a.id === this.agent);
     if (gone) this.agentGone(this.agent);

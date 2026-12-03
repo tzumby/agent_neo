@@ -32,6 +32,10 @@ pub enum Request {
     /// The windows of the apps the agent may use.
     Windows {
         task: String,
+        /// The apps this task may use, by the deployment's names: an agent
+        /// the user made has only those they let it use. None: every app.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        apps: Option<Vec<String>>,
     },
     /// A window's tree (or `root`'s subtree), or one field of `root` as text.
     Observe {
@@ -41,11 +45,19 @@ pub enum Request {
         root: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         read_text: Option<TextPage>,
+        /// The apps this task may use, by the deployment's names: an agent
+        /// the user made has only those they let it use. None: every app.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        apps: Option<Vec<String>>,
     },
     Find {
         task: String,
         window: String,
         query: Query,
+        /// The apps this task may use, by the deployment's names: an agent
+        /// the user made has only those they let it use. None: every app.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        apps: Option<Vec<String>>,
     },
     /// What an approval card shows and binds for a batch: per step, the
     /// element (or window) as the app has it now.
@@ -53,6 +65,10 @@ pub enum Request {
         task: String,
         window: String,
         steps: Vec<steps::Step>,
+        /// The apps this task may use, by the deployment's names: an agent
+        /// the user made has only those they let it use. None: every app.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        apps: Option<Vec<String>>,
     },
     /// The batch, if every step's target is still what `expect` describes.
     Act {
@@ -60,6 +76,10 @@ pub enum Request {
         window: String,
         steps: Vec<steps::Step>,
         expect: Vec<Binding>,
+        /// The apps this task may use, by the deployment's names: an agent
+        /// the user made has only those they let it use. None: every app.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        apps: Option<Vec<String>>,
     },
     /// The whole desktop: for the user, and the model's frame for pixel input.
     Screenshot {
@@ -97,6 +117,20 @@ pub struct Query {
     pub text_contains: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+}
+
+impl Request {
+    /// The apps the request is narrowed to (None: every app the broker allows).
+    pub fn apps(&self) -> Option<&[String]> {
+        match self {
+            Request::Windows { apps, .. }
+            | Request::Observe { apps, .. }
+            | Request::Find { apps, .. }
+            | Request::Prepare { apps, .. }
+            | Request::Act { apps, .. } => apps.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 impl Query {
@@ -549,6 +583,7 @@ ax:
                 name_contains: Some("Save".into()),
                 ..Query::default()
             },
+            apps: None,
         };
         let line = serde_json::to_string(&request).unwrap();
         assert_eq!(
@@ -556,6 +591,15 @@ ax:
             r#"{"op":"find","task":"t1","window":"w1","query":{"role":"menu item","name_contains":"Save"}}"#
         );
         assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        // Narrowed to some apps (an agent the user made): they go with it.
+        let narrowed = Request::Windows {
+            task: "t1".into(),
+            apps: Some(vec!["Slack".into()]),
+        };
+        let line = serde_json::to_string(&narrowed).unwrap();
+        assert_eq!(line, r#"{"op":"windows","task":"t1","apps":["Slack"]}"#);
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), narrowed);
+        assert_eq!(narrowed.apps(), Some(&["Slack".to_string()][..]));
         assert!(Query::default().is_empty());
         assert!(
             Query {

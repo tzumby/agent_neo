@@ -85,6 +85,11 @@ pub struct Config {
     pub desktop_apps: bool,
     /// The broker's socket, which only agentd may open.
     pub desktop_broker: PathBuf,
+    /// The apps the broker lets the agent use, by the names people know them
+    /// by (DESKTOP_APP_NAMES, comma-separated; Ansible renders it from the
+    /// broker's own list). The user lets an agent they made use some of them
+    /// (docs/project-agents.md §7.5).
+    pub desktop_app_names: Vec<String>,
     /// install_app: desktop apps from the Snap Store, each on a card the user
     /// approves, installed as root by the privileged helper (APP_INSTALLS=on).
     pub app_installs: bool,
@@ -205,6 +210,12 @@ impl Config {
                 .max(1),
             desktop_apps: get("DESKTOP_APPS", "off") == "on",
             desktop_broker: get("DESKTOP_BROKER", "/run/neo-desktop/broker.sock").into(),
+            desktop_app_names: get("DESKTOP_APP_NAMES", "")
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(String::from)
+                .collect(),
             app_installs: get("APP_INSTALLS", "off") == "on",
             snapd_socket: get("SNAPD_SOCKET", crate::snaps::SNAPD_SOCKET),
             checkpoints: get("CHECKPOINTS", "off") == "on",

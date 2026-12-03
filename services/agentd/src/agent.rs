@@ -468,6 +468,13 @@ struct RunState {
     /// conversation in the prompt cache. None: not settled yet.
     #[serde(default)]
     oversight: Option<bool>,
+    /// The desktop apps an agent the user made may use (docs/project-agents.md
+    /// §7.5), as its tools and prompt had them when the task started: they sit
+    /// ahead of its conversation in the prompt cache. Taking one away still
+    /// applies at once (the app tools ask agentd each time). None: not
+    /// settled yet, and always for the main agent, which has every app.
+    #[serde(default)]
+    agent_apps: Option<Vec<String>>,
     /// Notes came in with the work long enough: the conversation is
     /// shortened once the reply they came in has run all its calls.
     #[serde(default)]
@@ -2672,6 +2679,7 @@ impl Agent {
             plan_note: None,
             checkpoint_no: 0,
             oversight: None,
+            agent_apps: None,
             checkpoint_due: false,
             notes_asked: None,
             asks_unanswered: 0,
@@ -3036,10 +3044,19 @@ impl Agent {
         } else {
             Default::default()
         };
-        // An agent the user created (docs/project-agents.md) has no desktop
-        // apps and no pixel input: they'd see every agent's windows.
+        // An agent the user created (docs/project-agents.md) has the desktop
+        // apps the user let it use (§7.5), and no pixel input: screenshots
+        // show every agent's windows.
         let agent = self.session_agent(&state.session);
         let main = agent == MAIN;
+        let agent_apps = if main {
+            Vec::new()
+        } else {
+            state
+                .agent_apps
+                .get_or_insert_with(|| self.apps_of(&agent).unwrap_or_default())
+                .clone()
+        };
         let vision = *state
             .vision
             .get_or_insert_with(|| main && self.pixel_input(&state.model));
@@ -3049,7 +3066,7 @@ impl Agent {
             .oversight
             .get_or_insert_with(|| main && self.store.agents().is_ok_and(|agents| agents.len() > 1));
         let has = tools::Desktop {
-            apps: main && self.desktop.is_some(),
+            apps: self.desktop.is_some() && (main || !agent_apps.is_empty()),
             installs: main && self.cfg.app_installs,
             vision,
             checkpoints,
@@ -3060,6 +3077,8 @@ impl Agent {
         let identity = row.as_ref().map(|row| tools::Identity {
             name: &row.name,
             purpose: &row.purpose,
+            apps: &agent_apps,
+            desktop_apps: self.desktop.is_some(),
         });
         let prompt = tools::system_prompt_for(
             shell,
@@ -4464,8 +4483,12 @@ impl Agent {
                     _ => unreachable!("browser action arguments checked above"),
                 }
             }
-            "app_windows" | "app_observe" | "app_find" | "app_act" | "app_screenshot" | "app_gui"
-            | "app_zoom"
+            // An agent the user made: only the apps they let it use, which
+            // app_tool narrows to, and never a screenshot (§7.5).
+            "app_windows" | "app_observe" | "app_find" | "app_act" if self.desktop.is_some() => {
+                self.app_tool(task_id, name, args, schedule, resumed).await
+            }
+            "app_screenshot" | "app_gui" | "app_zoom"
                 if self.desktop.is_some() && self.agent_of(task_id) == MAIN =>
             {
                 self.app_tool(task_id, name, args, schedule, resumed).await
@@ -5847,6 +5870,7 @@ pub(crate) fn test_agent() -> (Arc<Agent>, std::path::PathBuf) {
         max_parallel_tasks: 3,
         desktop_apps: false,
         desktop_broker: dir.join("no-broker.sock"),
+        desktop_app_names: vec!["Mousepad".into(), "Slack".into()],
         app_installs: false,
         snapd_socket: dir.join("no-snapd.sock").display().to_string(),
         checkpoints: false,

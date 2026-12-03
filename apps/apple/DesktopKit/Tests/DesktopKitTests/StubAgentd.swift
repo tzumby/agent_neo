@@ -99,6 +99,29 @@ private final class StubProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+/// What the app sent, as JSON (a stub's request has its body as a stream).
+final class SentBodies: @unchecked Sendable {
+    private let lock = NSLock()
+    private var bodies: [[String: JSONValue]] = []
+
+    var all: [[String: JSONValue]] { lock.withLock { bodies } }
+
+    func add(_ request: URLRequest) -> [String: JSONValue] {
+        var data = request.httpBody ?? Data()
+        if let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while case let count = stream.read(&buffer, maxLength: buffer.count), count > 0 {
+                data.append(buffer, count: count)
+            }
+        }
+        let body = (try? JSONDecoder().decode([String: JSONValue].self, from: data)) ?? [:]
+        lock.withLock { bodies.append(body) }
+        return body
+    }
+}
+
 /// Waits until `condition` holds (up to `limit`).
 @MainActor
 func waitUntil(_ limit: Duration = .seconds(5), _ condition: () -> Bool) async throws {

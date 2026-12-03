@@ -54,6 +54,7 @@ uses the same model (CONSOLIDATION_MODEL). Steps:
                                    at least that many times (checkpoint.rs)
     {"expect_checkpoints_max": 0}  …and at most that many
     {"expect_tool": "look_back"}   the last task called that tool
+    {"expect_no_tool": ["open_url"]}  the last task called none of them
 
 A step with "v2": true only runs with MEMORY_V2=on; a scenario with
 "v2_only": true is skipped with it off. A scenario's "measures" (recall,
@@ -68,9 +69,12 @@ A scenario can also have:
                                    http://handbook.test/<name>: `chars` of
                                    handbook prose with `fact` in the middle
     "on_request": true             runs only when named with --scenario
-    "agents": [{"name", "purpose"}]
+    "agents": [{"name", "purpose", "apps"}]
                                    agents the user made (docs/project-agents.md),
-                                   each with a headless Chrome of its own
+                                   each with a headless Chrome of its own, and
+                                   the desktop apps it may use (§7.5; with
+                                   "env": {"DESKTOP_APPS": "on"}, and no broker
+                                   behind it: the app tools say it's unavailable)
 
 With agents, a step waits until every conversation has settled (a task
 waiting on a job counts as working; one parked on a card has settled), and:
@@ -307,6 +311,8 @@ class Desktop:
         for n, spec in enumerate(agents or []):
             made = http(self.base, "POST", "/api/v1/agents",
                         {"name": spec["name"], "color": colors[n % len(colors)], "purpose": spec.get("purpose", "")})
+            if spec.get("apps"):
+                made = http(self.base, "PATCH", f"/api/v1/agents/{made['id']}", {"apps": spec["apps"]})
             self.agents[spec["name"]] = made
 
     def start(self):
@@ -709,6 +715,10 @@ def run(scenario: dict, args, llm: dict) -> dict:
                 called = (last or {}).get("tools", [])
                 if not any(tool in called for tool in step["expect_tool_any"]):
                     result["problems"].append(f"called none of {step['expect_tool_any']}: {called}")
+            elif "expect_no_tool" in step:
+                called = [tool for tool in step["expect_no_tool"] if tool in (last or {}).get("tools", [])]
+                if called:
+                    result["problems"].append(f"called {called}")
             elif "expect_tool" in step:
                 if step["expect_tool"] not in (last or {}).get("tools", []):
                     result["problems"].append(f"never called {step['expect_tool']}: {(last or {}).get('tools')}")

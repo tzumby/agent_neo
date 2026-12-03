@@ -7,7 +7,7 @@ With a model that sees images (Claude's; on Together, Kimi-K3), it could also ta
 Three rules hold throughout:
 
 - **Every input is approved.** Each batch is one card, showing every step and the full text of anything typed; pixel steps are marked on the screenshot. Or the user approves the task's plan once, and the app it names stops asking until the task ends ([architecture.md](architecture.md) §6.11, Plans).
-- **Only listed apps.** The deployment lists the apps the agent may use: Mousepad and Slack.
+- **Only listed apps.** The deployment lists the apps the agent may use: Mousepad and Slack. An agent the user makes for a project uses only those the user lets it, and never takes screenshots ([project-agents.md](project-agents.md) §7.5).
 - **Apps come from the Snap Store.** The agent asks to install one, you approve it, and root installs it (§10).
 
 Contents: [1](#1-the-pieces) The pieces · [2](#2-hcu-the-pinned-release) HCU, the pinned release ·

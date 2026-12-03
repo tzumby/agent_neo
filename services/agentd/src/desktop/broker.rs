@@ -105,8 +105,13 @@ struct Window {
 }
 
 impl Window {
-    fn allowed(&self) -> bool {
-        self.rule.is_some() && !self.line.no_tree
+    /// Listed and readable, and one of `apps` when the request is narrowed
+    /// to some (an agent the user made: the apps they let it use).
+    fn allowed(&self, apps: Option<&[String]>) -> bool {
+        self.rule
+            .as_ref()
+            .is_some_and(|rule| apps.is_none_or(|apps| apps.contains(&rule.name)))
+            && !self.line.no_tree
     }
 }
 
@@ -229,21 +234,23 @@ impl<B: Backend> Broker<B> {
             state.issued.clear();
         }
         let done = |response| Ok((response, Delivery(None)));
+        let apps = request.apps().map(<[String]>::to_vec);
+        let apps = apps.as_deref();
         match request {
             Request::Status => done(self.status(state)),
-            Request::Windows { .. } => done(self.windows(state).await?),
+            Request::Windows { .. } => done(self.windows(state, apps).await?),
             Request::Observe {
                 window,
                 root,
                 read_text,
                 ..
             } => done(
-                self.observe(state, &window, root.as_deref(), read_text.as_ref())
+                self.observe(state, &window, root.as_deref(), read_text.as_ref(), apps)
                     .await?,
             ),
-            Request::Find { window, query, .. } => done(self.find(state, &window, &query).await?),
+            Request::Find { window, query, .. } => done(self.find(state, &window, &query, apps).await?),
             Request::Prepare { window, steps, .. } => {
-                done(match self.prepare(state, &window, &steps).await? {
+                done(match self.prepare(state, &window, &steps, apps).await? {
                     Ok(bindings) => Response {
                         ok: true,
                         bindings: Some(bindings),
@@ -257,7 +264,7 @@ impl<B: Backend> Broker<B> {
                 steps,
                 expect,
                 ..
-            } => self.act(state, &window, &steps, &expect).await,
+            } => self.act(state, &window, &steps, &expect, apps).await,
             Request::Zoom { task, region } => done(self.zoom(state, &task, region).await?),
             Request::PrepareGui { task, actions } => {
                 done(match self.prepare_gui(state, &task, &actions).await? {
@@ -369,10 +376,16 @@ impl<B: Backend> Broker<B> {
         Ok((result, off))
     }
 
-    async fn windows(&self, state: &mut State<B>) -> Result<Response> {
+    async fn windows(&self, state: &mut State<B>, apps: Option<&[String]>) -> Result<Response> {
         let (result, off) = self.list(state).await?;
         let mut text = vec![result.text.lines().next().unwrap_or_default().to_string()];
-        for window in state.windows.values().filter(|w| w.allowed()) {
+        // The apps this request may use, of the deployment's.
+        let rules: Vec<&AppRule> = self
+            .rules
+            .iter()
+            .filter(|r| apps.is_none_or(|apps| apps.contains(&r.name)))
+            .collect();
+        for window in state.windows.values().filter(|w| w.allowed(apps)) {
             let name = &window.rule.as_ref().expect("allowed").name;
             text.push(
                 window
@@ -382,17 +395,22 @@ impl<B: Backend> Broker<B> {
             );
         }
         if text.len() == 1 {
-            let names: Vec<&str> = self.rules.iter().map(|r| r.name.as_str()).collect();
-            text.push(format!(
-                "No window of an app you may use is open. The apps: {}.",
-                names.join(", ")
-            ));
+            let names: Vec<&str> = rules.iter().map(|r| r.name.as_str()).collect();
+            text.push(if names.is_empty() {
+                "No window of an app you may use is open: none of this desktop's apps is yours to use."
+                    .to_string()
+            } else {
+                format!(
+                    "No window of an app you may use is open. The apps: {}.",
+                    names.join(", ")
+                )
+            });
         }
         for app in off {
             if state
                 .backend
                 .exe(app.pid)
-                .is_some_and(|exe| self.rules.iter().any(|r| exe_matches(&r.exe, &exe)))
+                .is_some_and(|exe| rules.iter().any(|r| exe_matches(&r.exe, &exe)))
             {
                 text.push(app.line);
             }
@@ -409,7 +427,12 @@ impl<B: Backend> Broker<B> {
 
     /// The window, checked: shown to this task, still open, and an app's the
     /// agent may use. Refreshes the listing.
-    async fn usable(&self, state: &mut State<B>, window: &str) -> Result<Result<Window, Response>> {
+    async fn usable(
+        &self,
+        state: &mut State<B>,
+        window: &str,
+        apps: Option<&[String]>,
+    ) -> Result<Result<Window, Response>> {
         if !state.issued.contains(window) {
             return Ok(Err(Response::refused(
                 refusal::STALE,
@@ -418,7 +441,7 @@ impl<B: Backend> Broker<B> {
         }
         self.list(state).await?;
         Ok(match state.windows.get(window) {
-            Some(w) if w.allowed() => Ok(w.clone()),
+            Some(w) if w.allowed(apps) => Ok(w.clone()),
             Some(_) => Err(Response::refused(
                 refusal::NOT_ALLOWED,
                 format!("{window} isn't a window of an app you may use"),
@@ -445,8 +468,9 @@ impl<B: Backend> Broker<B> {
         window: &str,
         root: Option<&str>,
         read_text: Option<&TextPage>,
+        apps: Option<&[String]>,
     ) -> Result<Response> {
-        if let Err(refused) = self.usable(state, window).await? {
+        if let Err(refused) = self.usable(state, window, apps).await? {
             return Ok(refused);
         }
         // HCU sends a window's tree once per process and then only "Tree
@@ -494,11 +518,17 @@ impl<B: Backend> Broker<B> {
         })
     }
 
-    async fn find(&self, state: &mut State<B>, window: &str, query: &Query) -> Result<Response> {
+    async fn find(
+        &self,
+        state: &mut State<B>,
+        window: &str,
+        query: &Query,
+        apps: Option<&[String]>,
+    ) -> Result<Response> {
         if query.is_empty() {
             return Ok(Response::refused(refusal::INVALID, "give at least one filter"));
         }
-        if let Err(refused) = self.usable(state, window).await? {
+        if let Err(refused) = self.usable(state, window, apps).await? {
             return Ok(refused);
         }
         let arguments = json!({"mode": "find", "window_ref": window, "query": query});
@@ -520,11 +550,12 @@ impl<B: Backend> Broker<B> {
         state: &mut State<B>,
         window: &str,
         steps: &[Step],
+        apps: Option<&[String]>,
     ) -> Result<Result<Vec<Binding>, Response>> {
         if let Err(why) = steps::validate(steps) {
             return Ok(Err(Response::refused(refusal::INVALID, why)));
         }
-        let first = match self.usable(state, window).await? {
+        let first = match self.usable(state, window, apps).await? {
             Ok(w) => w,
             Err(refused) => return Ok(Err(refused)),
         };
@@ -541,7 +572,7 @@ impl<B: Backend> Broker<B> {
         let mut bindings = Vec::with_capacity(steps.len());
         for step in steps {
             if let Step::Activate { window: other } | Step::Close { window: other } = step {
-                let Some(target) = state.windows.get(other).filter(|w| w.allowed()).cloned() else {
+                let Some(target) = state.windows.get(other).filter(|w| w.allowed(apps)).cloned() else {
                     return Ok(Err(Response::refused(
                         refusal::NOT_ALLOWED,
                         format!("{other} isn't a window of an app you may use"),
@@ -635,6 +666,7 @@ impl<B: Backend> Broker<B> {
         window: &str,
         steps: &[Step],
         expect: &[Binding],
+        apps: Option<&[String]>,
     ) -> Result<(Response, Delivery)> {
         let refused = |code, message: String| Ok((Response::refused(code, message), Delivery(None)));
         if let Some(why) = Self::gate(state) {
@@ -646,7 +678,7 @@ impl<B: Backend> Broker<B> {
                 "computer-use restarted since this was approved; its refs are gone".into(),
             );
         }
-        let now = match self.prepare(state, window, steps).await? {
+        let now = match self.prepare(state, window, steps, apps).await? {
             Ok(bindings) => bindings,
             Err(refused) => return Ok((refused, Delivery(None))),
         };
@@ -969,7 +1001,7 @@ fn op_name(request: &Request) -> &'static str {
 fn task_of(request: &Request) -> Option<&str> {
     match request {
         Request::Status => None,
-        Request::Windows { task }
+        Request::Windows { task, .. }
         | Request::Observe { task, .. }
         | Request::Find { task, .. }
         | Request::Prepare { task, .. }
@@ -1276,6 +1308,7 @@ async fn warm_up<B: Backend>(broker: Arc<Broker<B>>) {
         let (response, _) = broker
             .handle(Request::Windows {
                 task: "broker".into(),
+                apps: None,
             })
             .await;
         if response.ok {
@@ -1566,7 +1599,10 @@ mod tests {
     }
 
     fn windows(task: &str) -> Request {
-        Request::Windows { task: task.into() }
+        Request::Windows {
+            task: task.into(),
+            apps: None,
+        }
     }
 
     fn observe(task: &str, window: &str, root: Option<&str>) -> Request {
@@ -1575,6 +1611,7 @@ mod tests {
             window: window.into(),
             root: root.map(String::from),
             read_text: None,
+            apps: None,
         }
     }
 
@@ -1591,6 +1628,7 @@ mod tests {
             task: task.into(),
             window: "w1".into(),
             steps: steps.to_vec(),
+            apps: None,
         }
     }
 
@@ -1600,6 +1638,7 @@ mod tests {
             window: "w1".into(),
             steps: steps.to_vec(),
             expect: expect.to_vec(),
+            apps: None,
         }
     }
 
@@ -1651,6 +1690,98 @@ mod tests {
             ask(&broker, observe("t1", "w2", None)).await.error.as_deref(),
             Some(refusal::STALE)
         );
+    }
+
+    /// A request narrowed to some apps (an agent the user made, §7.5 of
+    /// docs/project-agents.md): the others' windows aren't listed, read or
+    /// acted on, whatever the task was shown before.
+    #[tokio::test]
+    async fn a_request_narrowed_to_some_apps_reaches_only_theirs() {
+        let only = |apps: &[&str]| Some(apps.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        let (broker, calls, _) = broker();
+        let listed = ask(
+            &broker,
+            Request::Windows {
+                task: "t1".into(),
+                apps: only(&["Slack"]),
+            },
+        )
+        .await;
+        let text = listed.text.unwrap();
+        assert!(!text.contains("notes.txt"), "{text}");
+        assert!(
+            text.contains("No window of an app you may use is open: none of this desktop's apps"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("\"Mousepad\" (pid"),
+            "not even off the bus: {text}"
+        );
+
+        // Shown w1 by an unnarrowed listing, the task still can't use it narrowed.
+        ask(&broker, windows("t1")).await;
+        let narrowed_observe = Request::Observe {
+            task: "t1".into(),
+            window: "w1".into(),
+            root: None,
+            read_text: None,
+            apps: only(&["Slack"]),
+        };
+        assert_eq!(
+            ask(&broker, narrowed_observe).await.error.as_deref(),
+            Some(refusal::NOT_ALLOWED)
+        );
+        let find = Request::Find {
+            task: "t1".into(),
+            window: "w1".into(),
+            query: Query {
+                role: Some("button".into()),
+                ..Query::default()
+            },
+            apps: only(&[]),
+        };
+        assert_eq!(
+            ask(&broker, find).await.error.as_deref(),
+            Some(refusal::NOT_ALLOWED)
+        );
+
+        // Prepared for every app, then sent narrowed: refused, nothing sent.
+        looked(&broker, "t1").await;
+        let expect = bindings(&broker, "t1", &click_file()).await;
+        let act = Request::Act {
+            task: "t1".into(),
+            window: "w1".into(),
+            steps: click_file(),
+            expect,
+            apps: only(&["Slack"]),
+        };
+        assert_eq!(
+            ask(&broker, act).await.error.as_deref(),
+            Some(refusal::NOT_ALLOWED)
+        );
+        assert!(acts(&calls).is_empty());
+
+        // Narrowed to Mousepad, Mousepad is as before.
+        let listed = ask(
+            &broker,
+            Request::Windows {
+                task: "t1".into(),
+                apps: only(&["Mousepad"]),
+            },
+        )
+        .await;
+        assert!(listed.text.unwrap().contains("app=Mousepad"));
+        let prepared = ask(
+            &broker,
+            Request::Prepare {
+                task: "t1".into(),
+                window: "w1".into(),
+                steps: click_file(),
+                apps: only(&["Mousepad"]),
+            },
+        )
+        .await;
+        assert!(prepared.ok, "{prepared:?}");
     }
 
     #[tokio::test]

@@ -27,6 +27,9 @@ can't see the app, like \"Save the shopping list in Mousepad\".";
 const NO_ACTIONS: &str =
     "blocked: inputs on the desktop are disabled (Browser actions). Ask the user to Take over.";
 const NO_SCHEDULED: &str = "not done: input in apps needs the user's OK, and a scheduled run can't ask.";
+const NO_APPS: &str = "not done: the user hasn't let you use any of the desktop's apps (any more). Say in your \
+answer what you'd have done in which app: the user can let you use it in this agent's settings, or ask the main \
+agent to do it.";
 
 impl Agent {
     pub(super) async fn app_tool(
@@ -51,9 +54,16 @@ impl Agent {
             return Ok("not done: window is required (a wN from app_windows)".into());
         }
         let vision = self.sees_images(task_id);
+        // An agent the user made uses only the apps they let it (§7.5 of
+        // docs/project-agents.md), as of now: the broker narrows every request
+        // to them. The main agent's are None: every app the broker allows.
+        let apps = self.apps_of(&self.agent_of(task_id));
+        if apps.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(NO_APPS.into());
+        }
         match name {
             "app_windows" => Ok(answer(
-                desktop.request(&Request::Windows { task }).await,
+                desktop.request(&Request::Windows { task, apps }).await,
                 max_chars,
             )),
             "app_observe" => {
@@ -74,6 +84,7 @@ impl Agent {
                     window,
                     root: text("root").map(String::from),
                     read_text,
+                    apps,
                 };
                 Ok(answer(desktop.request(&request).await, max_chars))
             }
@@ -95,7 +106,14 @@ impl Agent {
                     );
                 }
                 Ok(answer(
-                    desktop.request(&Request::Find { task, window, query }).await,
+                    desktop
+                        .request(&Request::Find {
+                            task,
+                            window,
+                            query,
+                            apps,
+                        })
+                        .await,
                     max_chars,
                 ))
             }
@@ -171,6 +189,7 @@ impl Agent {
                         task: task.clone(),
                         window: window.clone(),
                         steps: steps.clone(),
+                        apps: apps.clone(),
                     })
                     .await;
                 let Some(bindings) = prepared.bindings.clone().filter(|_| prepared.ok) else {
@@ -206,6 +225,7 @@ impl Agent {
                         window,
                         steps,
                         expect: bindings,
+                        apps,
                     })
                     .await;
                 if done.error.as_deref() == Some(refusal::CHANGED) {
@@ -665,6 +685,79 @@ mod tests {
             note: None,
             for_task: false,
         })
+    }
+
+    /// An agent the user made (docs/project-agents.md §7.5): the apps they
+    /// let it use, as of each call, and never a screenshot.
+    #[tokio::test]
+    async fn an_agent_the_user_made_uses_only_the_apps_they_let_it() {
+        let (agent, dir, broker) = with_apps();
+        let id = "0a1b2c3d4e5f";
+        agent
+            .store
+            .create_agent(id, "Research", "teal", "", 1, "h1", 1)
+            .unwrap();
+        agent
+            .store
+            .start_run_in("h1", "t2", "x", None, "m", "v1", None)
+            .unwrap();
+        let mut browser = Browser::new(agent.cdp_for(crate::store::MAIN).unwrap());
+        let (_stop, mut cancel) = tokio::sync::watch::channel(false);
+        let mut call = async |name: &str, args: Value| {
+            agent
+                .call_tool(&mut browser, "t2", name, &args, false, None, None, &mut cancel)
+                .await
+                .unwrap()
+        };
+        let set = async |apps: &[&str]| {
+            let change = crate::agents::AgentChange {
+                apps: Some(apps.iter().map(|a| a.to_string()).collect()),
+                ..Default::default()
+            };
+            assert!(agent.update_agent(id, change, None).await.is_ok());
+        };
+
+        // None let yet: refused, and the broker isn't asked.
+        let refused = call("app_windows", json!({})).await;
+        assert!(
+            refused.starts_with("not done: the user hasn't let you use"),
+            "{refused}"
+        );
+        assert!(broker.asked.lock().unwrap().is_empty());
+
+        // Slack let: every request is narrowed to it.
+        set(&["slack"]).await;
+        call("app_windows", json!({})).await;
+        call("app_observe", json!({"window": "w1"})).await;
+        call("app_find", json!({"window": "w1", "role": "button"})).await;
+        let asked = broker.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 3);
+        for request in &asked {
+            assert_eq!(request.apps(), Some(&["Slack".to_string()][..]), "{request:?}");
+        }
+
+        // Never a screenshot or pixel input.
+        for tool in ["app_screenshot", "app_zoom", "app_gui"] {
+            assert!(call(tool, json!({})).await.starts_with("error: unknown tool"));
+        }
+        assert_eq!(broker.asked.lock().unwrap().len(), 3);
+
+        // Taken away: at once, mid-task too.
+        set(&[]).await;
+        let refused = call("app_observe", json!({"window": "w1"})).await;
+        assert!(
+            refused.starts_with("not done: the user hasn't let you use"),
+            "{refused}"
+        );
+        assert_eq!(broker.asked.lock().unwrap().len(), 3);
+
+        // The main agent's requests aren't narrowed.
+        agent
+            .app_tool("t1", "app_windows", &json!({}), None, None)
+            .await
+            .unwrap();
+        assert_eq!(broker.asked.lock().unwrap().last().unwrap().apps(), None);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]

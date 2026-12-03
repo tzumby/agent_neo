@@ -204,6 +204,7 @@ struct AgentSheet: View {
     @State private var browser: String?
     @State private var sites: [String] = []
     @State private var newSite = ""
+    @State private var apps: [String] = []
     @State private var typed = ""
     @State private var busy = false
     @State private var problem: String?
@@ -239,6 +240,26 @@ struct AgentSheet: View {
                     "\(agent.name) has a Chrome of its own, with its own sign-ins and cookies. Open it on the desktop to sign in to this project's accounts (a Gmail of its own, say). The main agent's Chrome and the other agents' never see them."
                 )
                 .sectionFooter()
+            }
+            if !store.desktopApps.isEmpty {
+                Section {
+                    ForEach(store.desktopApps, id: \.self) { app in
+                        Toggle(
+                            app,
+                            isOn: Binding(
+                                get: { apps.contains(app) },
+                                set: { on in Task { await setApp(app, on: on) } })
+                        )
+                        .disabled(busy)
+                    }
+                } header: {
+                    Text("Desktop apps it may use")
+                } footer: {
+                    Text(
+                        "\(agent.name) may read the windows of the apps you turn on and ask to use them: every click and keystroke still asks you on a card, or comes under a plan you approve. These apps are signed in to your own accounts, not only this project's, so \(agent.name) sees what's in them."
+                    )
+                    .sectionFooter()
+                }
             }
             Section {
                 ForEach(sites, id: \.self) { site in
@@ -306,6 +327,7 @@ struct AgentSheet: View {
             color = agent.color ?? AgentColors.free(among: store.agents)
             purpose = agent.purpose
             sites = agent.allowedSites
+            apps = agent.apps
         }
         .task {
             browser = (try? await client.agentInfo(agent.id))?.browser ?? "down"
@@ -351,6 +373,21 @@ struct AgentSheet: View {
         } catch {
             problem = words(error)
             return false
+        }
+    }
+
+    /// Turns an app on or off, saved at once: the whole list, in the
+    /// desktop's order (agentd checks each name).
+    private func setApp(_ app: String, on: Bool) async {
+        let next = store.desktopApps.filter { $0 == app ? on : apps.contains($0) }
+        busy = true
+        defer { busy = false }
+        do {
+            try await store.updateAgent(agent.id, apps: next, client: client)
+            apps = store.agents.first { $0.id == agent.id }?.apps ?? next
+            problem = nil
+        } catch {
+            problem = words(error)
         }
     }
 

@@ -123,6 +123,7 @@ export function mountAgent(store, view, { onTitle }) {
         h("p", { class: "lede agent-lede" }, agentDot(agent), agent.purpose || "No purpose given."),
         h("a", { class: "button", href: chatHash(homeOf(agent)) }, icon("chat"), "Chat")),
       browserSection(agent),
+      appsSection(agent),
       allowanceSection(agent),
       aboutSection(agent),
       deleteSection(agent));
@@ -145,6 +146,35 @@ export function mountAgent(store, view, { onTitle }) {
         `${agent.name} has a Chrome of its own, with its own sign-ins and cookies. Open it on the desktop to sign in to this project's accounts (a Gmail of its own, say). The main agent's Chrome and the other agents' never see them. `,
         h("span", { class: browser === "down" ? "error" : "strong" }, state)),
       h("div", { class: "card-actions card-actions-start" }, open));
+  }
+
+  // The desktop's apps it may read and ask to use (§7.5). The main agent uses them all.
+  function appsSection(agent) {
+    const offered = store.desktopApps;
+    if (!offered.length) return null;
+    const apps = Array.isArray(agent.apps) ? agent.apps : [];
+    const boxes = offered.map((app) => h("input", { type: "checkbox", checked: apps.includes(app) }));
+    const problem = h("p", { class: "error", hidden: true });
+    // Every box each time: the list replaces the one agentd has.
+    const save = (box) => busyButton(box, async () => {
+      try {
+        await store.updateAgent(agent.id, { apps: offered.filter((_, i) => boxes[i].checked) });
+        problem.hidden = true;
+        document.activeElement?.blur();
+        render();
+      } catch (error) {
+        box.checked = !box.checked;
+        problem.hidden = false;
+        problem.textContent = error.message;
+      }
+    });
+    boxes.forEach((box) => box.addEventListener("change", () => save(box)));
+    return h("section", { class: "settings-group" },
+      h("h2", { class: "page-h2" }, "Desktop apps it may use"),
+      h("p", { class: "muted agent-text" },
+        `${agent.name} may read the windows of the apps you tick here and ask to use them: every click and keystroke still asks you on a card, or comes under a plan you approve. These apps are signed in to your own accounts, not only this project's, so ${agent.name} sees what's in them. Its own Chrome stays its own.`),
+      offered.map((app, i) => h("label", { class: "toggle" }, boxes[i], h("span", null, app))),
+      problem);
   }
 
   // Sites it may click, type and press keys on without asking (§7.3).

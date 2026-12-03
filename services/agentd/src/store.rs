@@ -102,12 +102,15 @@ pub struct AgentRow {
     pub home_session: String,
     /// What it may do without asking (§7.3): `{"sites": [...]}`.
     pub allowance: Value,
+    /// The desktop apps it may use (§7.5), by the deployment's names. The
+    /// main agent uses every app; its list stays empty.
+    pub apps: Vec<String>,
     /// Unix seconds.
     pub created: i64,
     pub deleted: Option<i64>,
 }
 
-const AGENT_COLUMNS: &str = "id, name, color, purpose, slot, home_session, allowance, created, deleted";
+const AGENT_COLUMNS: &str = "id, name, color, purpose, slot, home_session, allowance, created, deleted, apps";
 
 fn agent_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRow> {
     let allowance: String = row.get(6)?;
@@ -123,6 +126,7 @@ fn agent_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRow> {
         allowance: serde_json::from_str(&allowance).unwrap_or_else(|_| serde_json::json!({})),
         created: row.get(7)?,
         deleted: row.get(8)?,
+        apps: serde_json::from_str(&row.get::<_, String>(9)?).unwrap_or_default(),
     })
 }
 
@@ -1332,7 +1336,9 @@ impl Store {
     }
 
     /// Renames, recolours, rewrites the purpose of, or sets what an agent
-    /// may do without asking (None leaves a field as it is).
+    /// may do without asking or the desktop apps it may use (None leaves a
+    /// field as it is).
+    #[allow(clippy::too_many_arguments)]
     pub fn update_agent(
         &self,
         id: &str,
@@ -1340,14 +1346,17 @@ impl Store {
         color: Option<&str>,
         purpose: Option<&str>,
         allowance: Option<&Value>,
+        apps: Option<&[String]>,
     ) -> Result<Option<AgentRow>> {
         let allowance = allowance.map(Value::to_string);
+        let apps = apps.map(|apps| serde_json::json!(apps).to_string());
         self.transact(|tx| {
             tx.execute(
                 "UPDATE agents SET name = COALESCE(?2, name), color = COALESCE(?3, color),
-                   purpose = COALESCE(?4, purpose), allowance = COALESCE(?5, allowance)
+                   purpose = COALESCE(?4, purpose), allowance = COALESCE(?5, allowance),
+                   apps = COALESCE(?6, apps)
                  WHERE id = ?1 AND deleted IS NULL",
-                params![id, name, color, purpose, allowance],
+                params![id, name, color, purpose, allowance, apps],
             )?;
             Ok(tx
                 .query_row(
@@ -2498,7 +2507,7 @@ fn migrate(conn: &Connection) -> Result<()> {
 }
 
 /// The schema version this agentd migrates to.
-const LATEST_VERSION: i64 = 14;
+const LATEST_VERSION: i64 = 15;
 
 /// Migrates up to `target` (tests build older databases with it).
 fn migrate_to(conn: &Connection, target: i64) -> Result<()> {
@@ -2662,6 +2671,13 @@ fn migrate_to(conn: &Connection, target: i64) -> Result<()> {
              PRAGMA user_version = 14; COMMIT;",
             now = unix_now()
         ))?;
+    }
+    if version < 15 && target >= 15 {
+        // The desktop apps an agent may use (docs/project-agents.md §7.5), as
+        // a JSON list of the deployment's names: none until the user says.
+        conn.execute_batch(
+            "BEGIN; ALTER TABLE agents ADD COLUMN apps TEXT NOT NULL DEFAULT '[]'; PRAGMA user_version = 15; COMMIT;",
+        )?;
     }
     // A queued resume's window came after 0.16.0's first builds made
     // `chat_queue`: their databases get it too.

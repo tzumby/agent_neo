@@ -706,6 +706,14 @@ async def agents(p, out):
     p.check(await p.until(f"fetch('/api/v1/agents/{agent}').then(r => r.json()).then(a => (a.allowance.sites || []).includes('acme.example'))", 10)
             and await p.until("[...document.querySelectorAll('#view-agent .md-chip')].some(c => c.textContent === 'acme.example')", 10),
             "…it may act without asking on a site you add")
+    # The desktop apps it may use (§7.5): none at first; ticking Slack saves at once.
+    p.check(await p.until("[...document.querySelectorAll('#view-agent label.toggle')].map(l => l.textContent).join() === 'Mousepad,Slack'", 10)
+            and await p.until(f"fetch('/api/v1/agents/{agent}').then(r => r.json()).then(a => a.apps.length === 0)", 10),
+            "…offers the desktop's apps, none on at first")
+    await p.js("[...document.querySelectorAll('#view-agent label.toggle')].find(l => l.textContent === 'Slack').querySelector('input').click()")
+    p.check(await p.until(f"fetch('/api/v1/agents/{agent}').then(r => r.json()).then(a => a.apps.length === 1 && a.apps[0] === 'Slack')", 10)
+            and await p.until("[...document.querySelectorAll('#view-agent label.toggle')].find(l => l.textContent === 'Slack').querySelector('input').checked", 10),
+            "…it may use Slack once you tick it")
     await p.js("""(() => { const f = document.querySelector('#view-agent form.agent-form');
         f.querySelector('input.field').value = 'Market research'; f.querySelector('button[type=submit]').click(); })()""")
     p.check(await p.until(f"{switcher}.includes('Market research')", 10), "…renamed, in the switcher too")

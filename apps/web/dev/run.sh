@@ -15,7 +15,9 @@
 # agentd with no model key, as a new desktop may: the chat asks for one (any
 # key works here, unless it has "bad" in it). Agents (docs/project-agents.md)
 # each get a headless Chrome of their own on port 9333+N: AGENT_SLOTS=<n>
-# (2 here, 0 for none) says how many can be made.
+# (2 here, 0 for none) says how many can be made. Native apps are on, with no
+# broker behind them: an agent's page offers Mousepad and Slack (docs/
+# project-agents.md §7.5), and the app tools say the desktop is unavailable.
 set -euo pipefail
 
 cd "$(dirname "$0")/../../.."
@@ -60,6 +62,7 @@ env -i PATH="$PATH" HOME="$work/home" LISTEN="unix:$sock" STATE_DIR="$work/state
   EGRESS_USER_HOSTS="$work/state/allowed-hosts.txt" EGRESS_BASE_HOSTS=".github.com pypi.org" \
   MODEL=zai-org/GLM-5.3 LLM_URL=http://127.0.0.1:8091/v1/chat/completions LLM_API_KEY="$model_key" \
   MEMORY_V2=on DESKTOP_NAME=neo-agent RUST_LOG=agentd=info \
+  DESKTOP_APPS=on DESKTOP_BROKER="$sockets/no-broker.sock" DESKTOP_APP_NAMES=Mousepad,Slack \
   REVIEW_EVERY_STEPS=6 PUSH_DEV_ENDPOINTS=on CHECKPOINT_MIN_CHARS=3000 CHECKPOINT_FORCE_CHARS=6000 \
   services/agentd/target/debug/agentd >"$work/agentd.log" 2>&1 &
 pids+=($!)

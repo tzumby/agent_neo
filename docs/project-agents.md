@@ -24,7 +24,7 @@
 | What the main agent reads of an agent's is outside content | Agents read pages and mail, so their conversations can carry injected text. Reading them taints the main agent's task like reading a page |
 | The main agent never answers a card. It passes along what you approved | Cards are the one check a person makes. A model that could answer them could be steered into answering its own. So authority only moves down: from you, through a plan you approved, to the agent the plan names |
 | Standing allowances per agent, set only by you | An agent that works in its own Gmail all day can't ask for every click. The allowance is yours to give, site by site, and the agent's own Chrome profile bounds it: it holds that project's accounts and nothing else |
-| No native-app tools and no Pixel input for agents | There's one screen. Those tools see every window on it, the main agent's and the other agents' |
+| Desktop apps for an agent only as you let it, app by app; no Pixel input for agents | The apps (Slack's, say) are signed in to your own accounts, not a project's, so using one is yours to give. Until 0.30.0 agents had none, and said nothing about it: asked to work in your Slack, an agent opened slack.com in its own Chrome and kept asking you to sign in (2026-12-03). Screenshots show the one screen, every agent's windows on it, so Pixel input stays the main agent's (§7.5) |
 | One proxy allowlist for every agent's shell, for now | One Squid. A site you allow for one agent's commands is allowed for all of them; the card says so |
 | Agents use the tools already installed, and install more with uv and npm in their own home | The Nix store is `worker`'s. Another user can run what's in it (tested, §15) but not add to it |
 
@@ -47,7 +47,7 @@
 - **Saved keys.** Its own (two agents can each have a `GITHUB_TOKEN`), 50 an agent. Every agent's values are redacted everywhere, so one agent's key never shows in another's context either.
 - **Chrome.** Its own process, profile and sign-ins (§8.1). Its conversations' windows are in it.
 - **Commands and files.** Its own Linux user and work folder (§8.2), with the hardening, limits and proxy `worker` has.
-- **Its name and purpose** in its system prompt, and the same tools as the main agent's, without the oversight tools (§6), the native-app tools and `install_app`.
+- **Its name and purpose** in its system prompt, and the same tools as the main agent's, without the oversight tools (§6), Pixel input and `install_app`. It has the native-app tools only for the desktop apps you let it use (§7.5).
 
 **Shared with every agent:**
 
@@ -122,6 +122,17 @@ When an agent's task would ask, agentd lets through, in this order: what the age
 | An agent | The main agent, on its own | No path. An agent's answer stays in its conversation until the main agent reads it |
 | An agent | Another agent | No path |
 
+### 7.5 Desktop apps an agent may use
+
+*Added in agentd 0.30.0, 2026-12-03.*
+
+- **What:** per agent, the desktop's native apps (docs/desktop-apps.md) it may use, by the deployment's names (`DESKTOP_APP_NAMES`, which Ansible renders from the broker's own list: Mousepad and Slack on the personal desktop). None until you say. The main agent uses every app, as before.
+- **Who sets it:** you, in the agent's screen ("Desktop apps it may use", a switch per app), through `PATCH /api/v1/agents/{id} {apps}`. Recorded with `by`, emitted as `agent.updated`. No tool reaches it.
+- **What it gives:** `app_windows`, `app_observe`, `app_find` and `app_act` on those apps' windows. Every input is a card as for the main agent (or under a plan you approved that names the app); an allowance never covers app input, and neither does what the main agent passes along. No `app_screenshot`, `app_zoom` or `app_gui`, whatever Pixel input says: a screenshot is the whole screen.
+- **How it holds:** agentd sends the agent's apps with every request to the broker, and the broker narrows its listing, the windows it reads and the targets of a batch to them (`Window::allowed`), as it already does to the deployment's list. Taking an app away applies to the agent's next call, a task under way included. A task keeps the tools and prompt it started with, for the prompt cache (`RunState.agent_apps`).
+- **The trade:** those apps are signed in to your own accounts, not only the project's, so the agent reads what's in them (its results taint the task, as for the main agent). The agent's prompt says so, and tells it to use the app, not the app's website, when asked for "my Slack".
+- **Without one:** an agent on a desktop with native apps is told they're the main agent's unless you let it, and to say so rather than send you to sign in to the app's website. The main agent's `agents` lists each agent's apps, and its rule says to do work in other apps itself.
+
 ## 8. The desktop
 
 ### 8.1 A Chrome per agent
@@ -162,6 +173,7 @@ CREATE TABLE agents (
   home_session TEXT,                    -- its first conversation ('main' for main)
   allowance TEXT NOT NULL DEFAULT '{}', -- {sites}
   created INTEGER NOT NULL, deleted INTEGER);
+ALTER TABLE agents ADD COLUMN apps TEXT NOT NULL DEFAULT '[]';  -- v15 (0.30.0): the desktop apps it may use (§7.5)
 ALTER TABLE sessions ADD COLUMN started_by TEXT;  -- 'main' for a job; null for yours
 CREATE TABLE keys (                               -- replaces secrets, whose key is the name alone
   agent TEXT NOT NULL, name TEXT NOT NULL, label TEXT NOT NULL,
@@ -181,13 +193,13 @@ CREATE TABLE keys (                               -- replaces secrets, whose key
 
 | Method | Path | Does |
 |---|---|---|
-| GET | `/api/v1/agents` | `{agents: [Agent], slots: {total, free}}`, the main agent first |
+| GET | `/api/v1/agents` | `{agents: [Agent], slots: {total, free}, desktop_apps}`, the main agent first. `desktop_apps`: the apps an agent can be let use (§7.5), `[]` without native apps |
 | POST | `/api/v1/agents` | `{name, color, purpose?}`: 201 `Agent`. 400 a bad name, colour or purpose; 409 a name in use, or no free slot; 503 its Chrome didn't start |
-| GET, PATCH, DELETE | `/api/v1/agents/{id}` | PATCH `{name?, color?, purpose?, allowance?}`. DELETE `{confirm}`: 204; 409 while it works or waits, or for `main`; 400 when `confirm` isn't its name |
+| GET, PATCH, DELETE | `/api/v1/agents/{id}` | PATCH `{name?, color?, purpose?, allowance?, apps?}` (`apps`: the whole list, names from `desktop_apps`; 400 for another name, or for `main`). DELETE `{confirm}`: 204; 409 while it works or waits, or for `main`; 400 when `confirm` isn't its name |
 | POST | `/api/v1/agents/{id}/browser/front` | Brings its Chrome's window to the front, for Take over |
 | GET | `/api/v1/pending` | Every open card: `{id, kind, agent, session, created, summary}` |
 
-An `Agent` is `{id, name, color, purpose, created, slot, home_session, state, needs_you, jobs, last, cost_today, allowance, browser}`: `state` and `needs_you` as a conversation's, over all of its conversations; `browser` is `up` or `down`.
+An `Agent` is `{id, name, color, purpose, created, slot, home_session, state, needs_you, jobs, last, cost_today, allowance, apps, browser}`: `apps` is the desktop apps it may use (null for `main`, which uses all of them); `state` and `needs_you` as a conversation's, over all of its conversations; `browser` is `up` or `down`.
 
 Existing endpoints take `?agent=<id>` and mean `main` without it, so today's apps keep working: the conversations' list and create, memory, schedules and keys. Usage stays the desktop's (one budget) and gains `by_agent`. An endpoint that names a conversation, a card, a memory or a schedule needs no agent. `/status` gains `agents {total, working, waiting}`, and `stage_detail` the agent.
 
@@ -203,7 +215,7 @@ Existing endpoints take `?agent=<id>` and mean `main` without it, so today's app
 All three. The web app first.
 
 - **A switcher:** the main agent on top, then each agent with its colour, name and a badge (working, needs you, queued). **+** opens "New agent": name, colour, purpose, and how many slots are left.
-- **Inside an agent:** its conversations (a job is marked "From the main agent"), and its Memory, Schedules, and Keys and tokens: today's screens, for that agent. Its screen has the purpose, the allowance ("May act without asking on…", with the warning from §7.3), Open browser, and Delete, which asks for its name.
+- **Inside an agent:** its conversations (a job is marked "From the main agent"), and its Memory, Schedules, and Keys and tokens: today's screens, for that agent. Its screen has the purpose, the desktop apps it may use (a switch each, with the warning from §7.5; only on a desktop with native apps), the allowance ("May act without asking on…", with the warning from §7.3), Open browser, and Delete, which asks for its name.
 - **Needs you:** one list of every agent's open cards, each opening its conversation. A notification's title starts with the agent's name.
 - **In the main agent's chat:** a job shows as a row ("Asked Research: …") that opens it, and a parked wait as "Waiting for Research". The `agent` card shows the agent, the message (editable) and what's passed along. A plan card's steps that name an agent say whose the site is.
 - **Take over** from an agent's conversation brings its Chrome forward first.

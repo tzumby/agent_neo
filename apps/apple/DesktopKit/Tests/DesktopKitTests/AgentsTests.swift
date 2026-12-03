@@ -288,3 +288,44 @@ private func event(_ seq: Int, _ kind: String, _ json: String) throws -> AgentEv
     }
     #expect(line.allowance && line.allowedFor == "Research")
 }
+
+private let appsBody = """
+    {"agents":[
+      {"id":"main","name":"Main","home_session":"main","allowance":{},"apps":null},
+      {"id":"a1","name":"Research","color":"teal","home_session":"h1","allowance":{},"apps":["Slack"]},
+      {"id":"a2","name":"Pricing","color":"blue","home_session":"h2","allowance":{}}],
+     "slots":{"total":5,"free":3},"desktop_apps":["Mousepad","Slack"]}
+    """
+
+@MainActor
+@Test func theDesktopAppsAnAgentMayUse() async throws {
+    let list = try JSONDecoder().decode(AgentList.self, from: Data(appsBody.utf8))
+    #expect(list.desktopApps == ["Mousepad", "Slack"])
+    // Research's; none for the main agent (null: it uses every one) or from an older agentd.
+    #expect(list.agents.map(\.apps) == [[], ["Slack"], []])
+    // An older agentd says nothing of the desktop's apps.
+    #expect(try JSONDecoder().decode(AgentList.self, from: Data(agentsBody.utf8)).desktopApps.isEmpty)
+
+    let stub = StubAgentd()
+    let sent = SentBodies()
+    stub.on("GET /api/v1/agents", appsBody)
+    stub.on("PATCH /api/v1/agents/a1") { request in
+        _ = sent.add(request)
+        return StubAgentd.Reply(
+            body: #"{"id":"a1","name":"Research","color":"teal","home_session":"h1","allowance":{"sites":["acme.example"]},"apps":["Mousepad","Slack"]}"#
+        )
+    }
+    let store = ChatStore()
+    await store.refreshAgents(client: stub.client)
+    #expect(store.desktopApps == ["Mousepad", "Slack"])
+
+    // The whole list, as `apps`, and nothing else; the sites, and no `apps`.
+    try await store.updateAgent("a1", apps: ["Mousepad", "Slack"], client: stub.client)
+    #expect(store.agents.first { $0.id == "a1" }?.apps == ["Mousepad", "Slack"])
+    try await store.updateAgent("a1", allowedSites: ["acme.example"], client: stub.client)
+    #expect(
+        sent.all == [
+            ["apps": .array([.string("Mousepad"), .string("Slack")])],
+            ["allowance": .object(["sites": .array([.string("acme.example")])])],
+        ])
+}

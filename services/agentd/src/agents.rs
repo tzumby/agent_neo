@@ -52,6 +52,8 @@ pub struct AgentChange {
     pub color: Option<String>,
     pub purpose: Option<String>,
     pub allowance: Option<Value>,
+    /// The desktop apps it may use: the whole list (§7.5).
+    pub apps: Option<Vec<String>>,
 }
 
 /// A name: one line, 1 to 40 characters, trimmed.
@@ -123,6 +125,25 @@ fn check_allowance(allowance: &Value) -> Result<Value, AgentError> {
     Ok(json!({"sites": sites}))
 }
 
+/// The desktop apps an agent may use (§7.5): each one the deployment's
+/// (`offered`, any case), kept in its spelling, without repeats.
+fn check_apps(apps: &[String], offered: &[String]) -> Result<Vec<String>, AgentError> {
+    let mut chosen: Vec<String> = Vec::new();
+    for app in apps {
+        let Some(name) = offered.iter().find(|name| name.eq_ignore_ascii_case(app.trim())) else {
+            return Err(AgentError::Invalid(if offered.is_empty() {
+                "this desktop has no apps an agent can use".to_string()
+            } else {
+                format!("{app} isn't one of this desktop's apps ({})", offered.join(", "))
+            }));
+        };
+        if !chosen.contains(name) {
+            chosen.push(name.clone());
+        }
+    }
+    Ok(chosen)
+}
+
 fn short_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
 }
@@ -132,8 +153,38 @@ fn unix_now() -> i64 {
 }
 
 impl Agent {
+    /// The desktop apps the user can let an agent use: every app the broker
+    /// allows, on a desktop with native apps.
+    pub(crate) fn offered_apps(&self) -> &[String] {
+        if self.cfg.desktop_apps {
+            &self.cfg.desktop_app_names
+        } else {
+            &[]
+        }
+    }
+
+    /// The desktop apps an agent's tasks may use (§7.5): None for the main
+    /// agent, which uses every app the broker allows; for an agent, what the
+    /// user let it use that the desktop still has (none without native apps).
+    pub(crate) fn apps_of(&self, agent: &str) -> Option<Vec<String>> {
+        if agent == MAIN {
+            return None;
+        }
+        let offered = self.offered_apps();
+        let granted = self
+            .store
+            .agent(agent)
+            .ok()
+            .flatten()
+            .filter(|row| row.deleted.is_none())
+            .map(|row| row.apps)
+            .unwrap_or_default();
+        Some(granted.into_iter().filter(|app| offered.contains(app)).collect())
+    }
+
     /// The agents, the main agent first, and the slots: `{agents, slots:
-    /// {total, free}}`. `browsers`: whether each one's Chrome answers (a
+    /// {total, free}, desktop_apps}`; `desktop_apps` are the apps the user
+    /// can let an agent use (§7.5). `browsers`: whether each one's Chrome answers (a
     /// DevTools call each, so only when asked: the apps' lists refresh often).
     pub async fn agents_view(&self, browsers: bool) -> Result<Value> {
         let rows = self.store.agents()?;
@@ -146,6 +197,7 @@ impl Agent {
         Ok(json!({
             "agents": agents,
             "slots": {"total": self.cfg.agent_slots, "free": self.cfg.agent_slots.saturating_sub(used)},
+            "desktop_apps": self.offered_apps(),
         }))
     }
 
@@ -217,6 +269,8 @@ impl Agent {
             "state": state, "needs_you": needs_you, "jobs": jobs, "last": last,
             "cost_today": today.get(&row.id).copied().unwrap_or(0.0),
             "allowance": row.allowance, "browser": browser,
+            // The main agent uses every app: null.
+            "apps": self.apps_of(&row.id),
         })
     }
 
@@ -276,7 +330,8 @@ impl Agent {
         Ok(view)
     }
 
-    /// Renames, recolours, rewrites what it's for, or sets the allowance.
+    /// Renames, recolours, rewrites what it's for, or sets the allowance or
+    /// the desktop apps it may use.
     pub async fn update_agent(
         &self,
         id: &str,
@@ -291,11 +346,16 @@ impl Agent {
         let color = change.color.as_deref().map(check_color).transpose()?;
         let purpose = change.purpose.as_deref().map(check_purpose).transpose()?;
         let allowance = change.allowance.as_ref().map(check_allowance).transpose()?;
-        if id == MAIN && (name.is_some() || allowance.is_some()) {
+        if id == MAIN && (name.is_some() || allowance.is_some() || change.apps.is_some()) {
             return Err(AgentError::Invalid(
-                "the main agent keeps its name and needs no allowance".into(),
+                "the main agent keeps its name, needs no allowance and uses every desktop app".into(),
             ));
         }
+        let apps = change
+            .apps
+            .as_deref()
+            .map(|apps| check_apps(apps, self.offered_apps()))
+            .transpose()?;
         let _changing = self.agents_changing.lock().await;
         if let Some(name) = &name
             && self
@@ -316,9 +376,16 @@ impl Agent {
                 color.as_deref(),
                 purpose.as_deref(),
                 allowance.as_ref(),
+                apps.as_deref(),
             )?
             .ok_or(AgentError::NotFound)?;
-        tracing::info!(agent = %id, by = ?by, allowance = allowance.is_some(), "agent changed");
+        tracing::info!(
+            agent = %id,
+            by = ?by,
+            allowance = allowance.is_some(),
+            apps = ?apps,
+            "agent changed"
+        );
         let view = self.describe_agent(&updated, &self.agents_today(), true).await;
         let mut event = view.clone();
         event["agent"] = json!(id);
@@ -651,6 +718,15 @@ impl Agent {
                 "; ${:.2} today.",
                 today.get(&row.id).copied().unwrap_or(0.0)
             ));
+            // The desktop apps it may use (§7.5), on a desktop that has them.
+            if !self.offered_apps().is_empty() {
+                let apps = self.apps_of(&row.id).unwrap_or_default();
+                line.push_str(&if apps.is_empty() {
+                    " Desktop apps: none.".to_string()
+                } else {
+                    format!(" Desktop apps: {}.", apps.join(", "))
+                });
+            }
             lines.push(line);
         }
         Ok(format!("The user's agents:\n{}", lines.join("\n")))
@@ -1283,6 +1359,7 @@ mod tests {
                 None,
                 None,
                 Some(&json!({"sites": ["acme.example"]})),
+                None,
             )
             .unwrap();
         agent
@@ -1535,6 +1612,24 @@ mod tests {
             .unwrap();
         assert_eq!(changed["name"], "Market research");
         assert_eq!(changed["allowance"], json!({"sites": ["mail.google.com"]}));
+        // Desktop apps (§7.5): none until the user says, and none to give on
+        // a desktop without native apps. The main agent's are null: all of them.
+        assert_eq!(changed["apps"], json!([]));
+        assert!(matches!(
+            agent
+                .update_agent(
+                    &id,
+                    AgentChange {
+                        apps: Some(vec!["Slack".into()]),
+                        ..Default::default()
+                    },
+                    None
+                )
+                .await,
+            Err(AgentError::Invalid(_))
+        ));
+        assert_eq!(agent.agent_view(MAIN).await.unwrap()["apps"], Value::Null);
+        assert_eq!(agent.agents_view(false).await.unwrap()["desktop_apps"], json!([]));
         assert!(matches!(
             agent
                 .update_agent(
@@ -1594,6 +1689,19 @@ mod tests {
         assert!(matches!(made, Err(AgentError::Unavailable(_))), "{made:?}");
         assert_eq!(agent.store.agents().unwrap().len(), 1);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn desktop_apps_are_the_deployments_own() {
+        let offered = ["Mousepad".to_string(), "Slack".to_string()];
+        assert_eq!(
+            check_apps(&["slack".into(), " Slack ".into()], &offered).unwrap(),
+            vec!["Slack".to_string()],
+            "its spelling, once"
+        );
+        assert_eq!(check_apps(&[], &offered).unwrap(), Vec::<String>::new());
+        assert!(check_apps(&["Terminal".into()], &offered).is_err());
+        assert!(check_apps(&["Slack".into()], &[]).is_err(), "no native apps");
     }
 
     #[test]

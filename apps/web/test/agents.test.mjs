@@ -167,6 +167,20 @@ test("a desktop from before agents: everything is the main agent's", async () =>
   assert.deepEqual(api.calls.filter((c) => c[0] === "sessions"), [["sessions", MAIN]]);
 });
 
+test("the desktop's apps an agent can be allowed: none when agentd doesn't say", async () => {
+  const api = desktop();
+  const store = await connected(api);
+  assert.deepEqual(store.desktopApps, [], "an agentd from before the grant");
+  api.agents = async () => ({ agents: [main, { ...research, apps: ["Slack"] }], slots: { total: 5, free: 4 }, desktop_apps: ["Mousepad", "Slack"] });
+  await store.loadAgents();
+  assert.deepEqual(store.desktopApps, ["Mousepad", "Slack"]);
+  assert.deepEqual(store.agentInfo("a1").apps, ["Slack"]);
+  api.agents = async () => ({ agents: [main], slots: { total: 5, free: 5 }, desktop_apps: null });
+  await store.loadAgents();
+  assert.deepEqual(store.desktopApps, []);
+  assert.deepEqual((await connected(desktop({ older: true }))).desktopApps, [], "a desktop from before agents");
+});
+
 test("the main agent's jobs in the chat: its card, the job's row, and its message in the job", async () => {
   const { Timeline, coveredWords } = await import("../public/assets/js/timeline.js");
   const t = new Timeline();

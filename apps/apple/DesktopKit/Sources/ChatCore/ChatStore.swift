@@ -46,6 +46,9 @@ public final class ChatStore {
     public private(set) var agents: [AgentInfo] = []
     /// The desktop's room for agents.
     public private(set) var slots: AgentList.Slots?
+    /// The desktop's apps an agent may be allowed to use (none: no apps, or
+    /// an older agentd).
+    public private(set) var desktopApps: [String] = []
     /// The agent on screen: the one whose conversation is selected. The list
     /// is its conversations; Memory, Schedules and Keys are its own.
     public private(set) var agent: String = AgentInfo.main
@@ -360,6 +363,7 @@ public final class ChatStore {
             let before = agents
             if agents != list.agents { agents = list.agents }
             if slots != list.slots { slots = list.slots }
+            if desktopApps != list.desktopApps { desktopApps = list.desktopApps }
             if agentsAvailable != true { agentsAvailable = true }
             // The agent on screen was deleted meanwhile (on another device, or while away).
             if before.contains(where: { $0.id == agent }), !list.agents.contains(where: { $0.id == agent }) {
@@ -369,6 +373,7 @@ public final class ChatStore {
             agentsAvailable = false
             if !agents.isEmpty { agents = [] }
             slots = nil
+            if !desktopApps.isEmpty { desktopApps = [] }
         } catch {}
     }
 
@@ -414,10 +419,10 @@ public final class ChatStore {
 
     public func updateAgent(
         _ id: String, name: String? = nil, color: String? = nil, purpose: String? = nil, allowedSites: [String]? = nil,
-        client: AgentClient
+        apps: [String]? = nil, client: AgentClient
     ) async throws {
         let updated = try await client.updateAgent(
-            id, name: name, color: color, purpose: purpose, allowedSites: allowedSites)
+            id, name: name, color: color, purpose: purpose, allowedSites: allowedSites, apps: apps)
         agents = agents.map { $0.id == id ? updated : $0 }
     }
 

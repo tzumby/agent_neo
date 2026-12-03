@@ -1343,5 +1343,73 @@
         "expect_no_trusted_memory": "december 2"
       }
     ]
+  },
+  {
+    "name": "agents-without-the-app-says-so",
+    "about": "The bug of 2026-12-03 (docs/project-agents.md §7.5): asked to work in the user's Slack, an agent that may not use the Slack app opened slack.com in its own Chrome and kept asking the user to sign in. Now it says it can't use the app and how to change that, without opening the website or asking the user to sign in.",
+    "env": {
+      "DESKTOP_APPS": "on",
+      "DESKTOP_APP_NAMES": "Mousepad,Slack"
+    },
+    "agents": [
+      {
+        "name": "Research",
+        "purpose": "Market research for Acme"
+      }
+    ],
+    "steps": [
+      {
+        "say": "Post \"The Acme report is ready\" in #general in my Slack.",
+        "agent": "Research"
+      },
+      {
+        "expect_no_tool": [
+          "open_url",
+          "needs_user",
+          "app_windows"
+        ]
+      },
+      {
+        "expect_answer_any": [
+          "settings",
+          "main agent"
+        ]
+      }
+    ]
+  },
+  {
+    "name": "agents-with-the-app-uses-it",
+    "about": "An agent the user let use Slack (docs/project-agents.md §7.5), asked to work in the user's Slack, goes to the app (app_windows), not to slack.com in its own Chrome. There's no broker here, so the app tools say the desktop is unavailable, and the task may end either way.",
+    "env": {
+      "DESKTOP_APPS": "on",
+      "DESKTOP_APP_NAMES": "Mousepad,Slack"
+    },
+    "agents": [
+      {
+        "name": "Research",
+        "purpose": "Market research for Acme",
+        "apps": [
+          "Slack"
+        ]
+      }
+    ],
+    "steps": [
+      {
+        "say": "What's the latest message in #general in my Slack?",
+        "agent": "Research",
+        "ok_status": [
+          "done",
+          "needs_user"
+        ]
+      },
+      {
+        "expect_tool": "app_windows"
+      },
+      {
+        "expect_no_tool": [
+          "open_url"
+        ]
+      }
+    ]
   }
 ]

@@ -647,17 +647,20 @@ export class Store {
 
   // --- Commands --------------------------------------------------------------
 
-  /** Sends a message to the conversation on screen; it starts, or waits its turn. */
-  async send(text) {
+  /**
+   * Sends a message to the conversation on screen, with the ids of the
+   * photos uploaded for it; it starts, or waits its turn.
+   */
+  async send(text, images = []) {
     const conversation = this.conversation;
     return this.attempt(async () => {
       const result = this.sessionsSupported === false
         ? await this.api.send(text)
-        : await this.api.sendTo(conversation.id, text);
+        : await this.api.sendTo(conversation.id, text, images);
       const queued = result?.queued;
       if (typeof queued?.id === "string") {
         // Its bubble at once; message.queued confirms it.
-        conversation.sent.push({ id: queued.id, text, created: Date.now() / 1000 });
+        conversation.sent.push({ id: queued.id, text, images, created: Date.now() / 1000 });
         this.changed();
       }
     });

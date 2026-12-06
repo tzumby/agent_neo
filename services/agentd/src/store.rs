@@ -149,9 +149,23 @@ pub struct QueuedMessage {
     /// `Carry`), from its Action needed card.
     #[serde(skip)]
     pub carry: Option<String>,
+    /// The photos it came with (docs/photos.md), by id.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
-const QUEUED_COLUMNS: &str = "id, session, text, by_user, created, tab_target, carry";
+const QUEUED_COLUMNS: &str = "id, session, text, by_user, created, tab_target, carry, images";
+
+/// A JSON list of photo ids, as `history` and `chat_queue` keep it (null for none).
+fn images_column(images: &[String]) -> Option<String> {
+    (!images.is_empty()).then(|| serde_json::to_string(images).unwrap_or_default())
+}
+
+fn images_of(column: Option<String>) -> Vec<String> {
+    column
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
 
 fn queued_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedMessage> {
     Ok(QueuedMessage {
@@ -162,6 +176,7 @@ fn queued_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedMessage
         created: row.get(4)?,
         tab: row.get(5)?,
         carry: row.get(6)?,
+        images: images_of(row.get(7)?),
     })
 }
 
@@ -203,6 +218,9 @@ pub struct HistoryEntry {
     pub ts: String,
     pub role: String,
     pub text: String,
+    /// The photos the user sent with it (docs/photos.md), by id.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 pub struct Store {
@@ -1252,8 +1270,20 @@ impl Store {
     /// needed cards go, its row stays (marked deleted) so its runs keep their
     /// title, and its schedules report to its agent's home conversation from
     /// now on (`main` for the main agent's).
-    pub fn delete_session(&self, id: &str, now: i64) -> Result<()> {
+    /// Returns the ids of the photos its messages had, for the caller to
+    /// delete (docs/photos.md).
+    pub fn delete_session(&self, id: &str, now: i64) -> Result<Vec<String>> {
         self.transact(|tx| {
+            let mut photos = Vec::new();
+            for table in ["history", "chat_queue"] {
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT images FROM {table} WHERE session = ?1 AND images IS NOT NULL"
+                ))?;
+                let rows = stmt.query_map(params![id], |row| row.get::<_, Option<String>>(0))?;
+                for row in rows {
+                    photos.extend(images_of(row?));
+                }
+            }
             tx.execute(
                 "UPDATE sessions SET deleted = ?2, tab_target = NULL WHERE id = ?1",
                 params![id, now],
@@ -1274,7 +1304,7 @@ impl Store {
                    'main') WHERE session = ?1",
                 params![id],
             )?;
-            Ok(())
+            Ok(photos)
         })
     }
 
@@ -1419,24 +1449,35 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         Ok(conn
             .query_row(
-                "SELECT role, content, COALESCE(CAST(strftime('%s', ts) AS INTEGER), 0) FROM history
+                "SELECT role, content, COALESCE(CAST(strftime('%s', ts) AS INTEGER), 0), images FROM history
                  WHERE session = ?1 ORDER BY id DESC LIMIT 1",
                 params![session],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| {
+                    // Photos with no words: "Photo", "3 photos" (docs/photos.md).
+                    let text: String = row.get(1)?;
+                    let photos = images_of(row.get(3)?);
+                    let text = if text.is_empty() && !photos.is_empty() {
+                        crate::photos::label(photos.len())
+                    } else {
+                        text
+                    };
+                    Ok((row.get(0)?, text, row.get(2)?))
+                },
             )
             .optional()?)
     }
 
     // --- Queued messages ------------------------------------------------------------
 
-    /// Queues a message (`tab`: the window it carries on in); its position
-    /// in its conversation's queue (1 = next).
+    /// Queues a message (`tab`: the window it carries on in; `images`: its
+    /// photos); its position in its conversation's queue (1 = next).
     #[allow(clippy::too_many_arguments)]
     pub fn queue_message(
         &self,
         id: &str,
         session: &str,
         text: &str,
+        images: &[String],
         by: Option<&str>,
         tab: Option<&str>,
         carry: Option<&str>,
@@ -1444,9 +1485,9 @@ impl Store {
     ) -> Result<i64> {
         self.transact(|tx| {
             tx.execute(
-                "INSERT INTO chat_queue (id, session, text, by_user, created, tab_target, carry)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![id, session, text, by, now, tab, carry],
+                "INSERT INTO chat_queue (id, session, text, by_user, created, tab_target, carry, images)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![id, session, text, by, now, tab, carry, images_column(images)],
             )?;
             tx.execute(
                 "UPDATE sessions SET updated = MAX(updated, ?2) WHERE id = ?1",
@@ -1475,7 +1516,7 @@ impl Store {
     pub fn queue_heads(&self) -> Result<Vec<QueuedMessage>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT q.id, q.session, q.text, q.by_user, q.created, q.tab_target, q.carry FROM chat_queue q
+            "SELECT q.id, q.session, q.text, q.by_user, q.created, q.tab_target, q.carry, q.images FROM chat_queue q
              JOIN sessions s ON s.id = q.session
              WHERE s.archived = 0 AND s.deleted IS NULL
                AND q.rowid = (SELECT MIN(rowid) FROM chat_queue WHERE session = q.session)
@@ -2178,10 +2219,15 @@ impl Store {
 
     /// Adds to a conversation's history, which counts as its latest change.
     pub fn add_history_in(&self, session: &str, role: &str, text: &str) -> Result<()> {
+        self.add_history_with(session, role, text, &[])
+    }
+
+    /// `add_history_in`, with the photos the user sent (docs/photos.md).
+    pub fn add_history_with(&self, session: &str, role: &str, text: &str, images: &[String]) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO history (role, content, session) VALUES (?1, ?2, ?3)",
-            params![role, text, session],
+            "INSERT INTO history (role, content, session, images) VALUES (?1, ?2, ?3, ?4)",
+            params![role, text, session, images_column(images)],
         )?;
         conn.execute(
             "UPDATE sessions SET updated = MAX(updated, ?2) WHERE id = ?1",
@@ -2200,8 +2246,8 @@ impl Store {
     pub fn history_in(&self, session: &str, limit: i64) -> Result<Vec<HistoryEntry>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT ts, role, content FROM (SELECT id, ts, role, content FROM history WHERE session = ?2
-               ORDER BY id DESC LIMIT ?1)
+            "SELECT ts, role, content, images FROM (SELECT id, ts, role, content, images FROM history
+               WHERE session = ?2 ORDER BY id DESC LIMIT ?1)
              ORDER BY id",
         )?;
         let rows = stmt.query_map(params![limit, session], |row| {
@@ -2209,6 +2255,7 @@ impl Store {
                 ts: row.get(0)?,
                 role: row.get(1)?,
                 text: row.get(2)?,
+                images: images_of(row.get(3)?),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -2507,7 +2554,7 @@ fn migrate(conn: &Connection) -> Result<()> {
 }
 
 /// The schema version this agentd migrates to.
-const LATEST_VERSION: i64 = 15;
+const LATEST_VERSION: i64 = 16;
 
 /// Migrates up to `target` (tests build older databases with it).
 fn migrate_to(conn: &Connection, target: i64) -> Result<()> {
@@ -2677,6 +2724,15 @@ fn migrate_to(conn: &Connection, target: i64) -> Result<()> {
         // a JSON list of the deployment's names: none until the user says.
         conn.execute_batch(
             "BEGIN; ALTER TABLE agents ADD COLUMN apps TEXT NOT NULL DEFAULT '[]'; PRAGMA user_version = 15; COMMIT;",
+        )?;
+    }
+    if version < 16 && target >= 16 {
+        // The photos a message came with (docs/photos.md): a JSON list of
+        // ids, null for none. An older agentd leaves them out.
+        conn.execute_batch(
+            "BEGIN; ALTER TABLE history ADD COLUMN images TEXT;
+             ALTER TABLE chat_queue ADD COLUMN images TEXT;
+             PRAGMA user_version = 16; COMMIT;",
         )?;
     }
     // A queued resume's window came after 0.16.0's first builds made
@@ -2876,6 +2932,30 @@ mod tests {
     #[allow(unused_imports)]
     use crate::store::MAIN;
     use serde_json::json;
+
+    #[test]
+    fn a_messages_photos_are_kept_and_go_with_its_conversation() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let (a, b) = ("a".repeat(32), "b".repeat(32));
+        store
+            .add_history_with(MAIN, "user", "Add these", &[a.clone(), b.clone()])
+            .unwrap();
+        store.add_history_in(MAIN, "assistant", "Added.").unwrap();
+        let history = store.history_in(MAIN, 10).unwrap();
+        assert_eq!(history[0].images, vec![a.clone(), b.clone()]);
+        assert!(history[1].images.is_empty());
+        // Only a message with photos says so in the API's JSON.
+        assert!(serde_json::to_value(&history[1]).unwrap().get("images").is_none());
+        // Photos with no words: the conversations list names them.
+        store
+            .add_history_with(MAIN, "user", "", std::slice::from_ref(&a))
+            .unwrap();
+        assert_eq!(store.last_message(MAIN).unwrap().unwrap().1, "Photo");
+        store
+            .add_history_with(MAIN, "user", "", &[a.clone(), b.clone()])
+            .unwrap();
+        assert_eq!(store.last_message(MAIN).unwrap().unwrap().1, "2 photos");
+    }
 
     #[test]
     fn events_history_and_settings() {

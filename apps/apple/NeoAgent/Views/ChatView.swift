@@ -177,9 +177,18 @@ struct ChatView: View {
                 Composer(
                     text: Bindable(conversation).draft, busy: conversation.busy, stopping: conversation.stopping,
                     canSend: store.connection == .live, queues: conversations, focus: $composing,
-                    agentName: agentName, onSend: { send(conversation.draft) }, onStop: stop
+                    agentName: agentName, photos: conversation.photos, photosHeld: photosHeld,
+                    canAttach: canAttach, onAttach: attach,
+                    onRemovePhoto: { store.detach($0, from: conversation.id) },
+                    onSend: { send(conversation.draft) }, onStop: stop
                 ) {
-                    DesktopMenu(store: store, client: client, desktopName: desktopName)
+                    HStack(spacing: 2) {
+                        // Photos (agentd 0.31.0, docs/photos.md).
+                        if store.status?.takesPhotos == true {
+                            PhotoAttachButton(enabled: canAttach, help: attachHelp, onPick: attach)
+                        }
+                        DesktopMenu(store: store, client: client, desktopName: desktopName)
+                    }
                 } trailing: {
                     ModelPicker(store: store, client: client)
                 }
@@ -524,15 +533,46 @@ struct ChatView: View {
         Task { await store.stop(id, client: client) }
     }
 
+    /// The chat model, in words, for what the paperclip says.
+    private var modelLabel: String {
+        store.status.map { ModelName.display($0.settings.model) } ?? "This model"
+    }
+
+    /// The paperclip works: a model that sees photos, a desktop it can reach, room for more.
+    private var canAttach: Bool {
+        store.status?.seesPhotos == true && store.connection == .live
+            && conversation.photos.count < Photos.perMessage
+    }
+
+    private var attachHelp: String {
+        store.status?.seesPhotos == true ? "Attach photos" : "\(modelLabel) can't see photos: pick another model to attach one"
+    }
+
+    /// Photos wait in the composer for a model that can see them.
+    private var photosHeld: String? {
+        conversation.photos.isEmpty || store.status?.seesPhotos == true
+            ? nil : "\(modelLabel) can't see photos. Pick a model that can, or remove them."
+    }
+
+    private func attach(_ images: [Data]) {
+        guard !images.isEmpty else { return }
+        let id = conversation.id
+        Task { await store.attach(images, to: id, client: client) }
+    }
+
     /// `checked`: the user chose to send a message with a key in it.
     private func send(_ text: String, checked: Bool = false) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        let photos = conversation.photos
+        guard !text.isEmpty || !photos.isEmpty else { return }
+        // Still uploading, or for a model that can't see them: Send is off.
+        guard !conversation.preparingPhotos, photosHeld == nil else { return }
         if !checked, let found = KeyDetector.find(in: text) {
             foundKey = found
             return
         }
         conversation.draft = ""
+        conversation.photos = []
         sent += 1
         #if os(macOS)
             // At once: offsets seen mid-animation would read as scrolled up.
@@ -542,7 +582,12 @@ struct ChatView: View {
             withAnimation(.snappy) { position.scrollTo(edge: .bottom) }
         #endif
         let id = conversation.id
-        Task { await store.send(text, to: id, client: client) }
+        let chat = conversation
+        Task {
+            let went = await store.send(text, images: photos.compactMap(\.uploaded), to: id, client: client)
+            // Didn't go: the photos are back in the composer, to try again.
+            if !went, chat.photos.isEmpty { chat.photos = photos }
+        }
     }
 }
 
@@ -570,28 +615,43 @@ private struct Composer<Leading: View, Trailing: View>: View {
     var focus: FocusState<Bool>.Binding
     /// The agent the user made that this chat is with (nil: the main agent).
     let agentName: String?
+    /// Photos to go with the message (docs/photos.md), and why they wait, if they do.
+    let photos: [DraftPhoto]
+    let photosHeld: String?
+    /// Pasting or dropping a photo works (the Mac).
+    let canAttach: Bool
+    let onAttach: ([Data]) -> Void
+    let onRemovePhoto: (DraftPhoto.ID) -> Void
     let onSend: () -> Void
     let onStop: () -> Void
     @ViewBuilder let leading: Leading
     @ViewBuilder let trailing: Trailing
 
-    private var empty: Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var empty: Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && photos.isEmpty }
+
+    /// Photos still uploading, or for a model that can't see them.
+    private var photosWait: Bool { photos.contains { !$0.ready } || photosHeld != nil }
 
     /// Send shows when idle, and while it works once there's something to queue.
     private var showsSend: Bool { !busy || (queues && !empty) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if !photos.isEmpty {
+                DraftPhotoTray(photos: photos, held: photosHeld, onRemove: onRemovePhoto)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 12)
+            }
             TextField(busy && queues ? "Queue a message" : agentName.map { "Ask \($0)" } ?? "Ask your desktop", text: $text, axis: .vertical)
                 .lineLimit(1...8)
                 .focused(focus)
                 .textFieldStyle(.plain)
                 #if os(macOS)
                     // Return sends, as in Messages (⌥Return starts a new line).
-                    .onSubmit { if showsSend, canSend { onSend() } }
+                    .onSubmit { if showsSend, canSend, !photosWait { onSend() } }
                 #endif
                 .padding(.horizontal, 18)
-                .padding(.top, 15)
+                .padding(.top, photos.isEmpty ? 15 : 4)
             // Never wider than the composer: on an iPhone a long desktop or
             // model name (or a large text size) would otherwise widen the
             // whole chat past the screen's edges. The desktop's name gives
@@ -609,6 +669,7 @@ private struct Composer<Leading: View, Trailing: View>: View {
         .contentShape(.rect)
         // A tap anywhere on it (not a control) goes to the text.
         .onTapGesture { focus.wrappedValue = true }
+        .takesPhotos(enabled: canAttach, onAttach)
         .floating(.rect(cornerRadius: 26))
     }
 
@@ -640,7 +701,7 @@ private struct Composer<Leading: View, Trailing: View>: View {
                 .buttonStyle(SendButtonStyle())
                 .accessibilityLabel(busy ? "Queue" : "Send")
                 .help(busy ? "Queue" : "Send")
-                .disabled(empty || !canSend)
+                .disabled(empty || !canSend || photosWait)
                 .transition(.scale.combined(with: .opacity))
             }
         }
@@ -804,8 +865,11 @@ private struct QueuedBubble: View {
             .font(.app(.caption).weight(.medium))
             .foregroundStyle(.secondary)
             .padding(.trailing, 6)
+            if !message.images.isEmpty {
+                SentPhotos(ids: message.images).opacity(0.6)
+            }
             HStack(alignment: .top, spacing: 10) {
-                Text(message.text)
+                Text(message.text.isEmpty ? (message.images.count == 1 ? "A photo" : "\(message.images.count) photos") : message.text)
                     .foregroundStyle(.secondary)
                     .lineLimit(8)
                     .fixedSize(horizontal: false, vertical: true)

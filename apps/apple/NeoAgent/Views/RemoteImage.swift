@@ -12,6 +12,9 @@ import SwiftUI
 struct RemoteImage: View {
     let path: String
     var aspectRatio: CGFloat = 1280.0 / 800.0
+    /// Fills the frame it's given, cropped (a sent photo's square), rather
+    /// than taking the image's shape.
+    var fill = false
     @Environment(\.agentClient) private var client
     @State private var image: Decoded?
     @State private var failed = false
@@ -33,7 +36,7 @@ struct RemoteImage: View {
                 ProgressView()
             }
         }
-        .aspectRatio(image.map { $0.size.width / max($0.size.height, 1) } ?? aspectRatio, contentMode: .fit)
+        .aspectRatio(fill ? nil : image.map { $0.size.width / max($0.size.height, 1) } ?? aspectRatio, contentMode: .fit)
         .clipShape(.rect(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.hairline, lineWidth: 0.5))
         .task(id: path) { await load() }

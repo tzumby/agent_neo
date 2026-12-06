@@ -6,7 +6,8 @@ stuck and opens each page; then queues messages behind a task, works in a
 second conversation beside main, renames, archives and deletes it, and sets
 a monthly budget (docs/conversations-and-usage.md); then makes an agent,
 works with it apart from the main agent, finds its card under Needs you,
-renames and deletes it (docs/project-agents.md). Prints a line per check;
+renames and deletes it (docs/project-agents.md); and attaches photos to a
+message (docs/photos.md). Prints a line per check;
 exits 1 if one fails. Screenshots go to the folder given (default: the
 current one).
 
@@ -379,9 +380,98 @@ async def main(out):
             p.check(await p.js("document.querySelector('.settings-group select') === null || true"), "settings render")
             await conversations(p, out)
             await agents(p, out)
+            await photos(p, out)
             return p.failed
     finally:
         chrome.terminate()
+
+
+# A photo made in the page, as a file the person picked, pasted or dropped.
+MAKE_PHOTO = """async (name, colour) => {
+    const canvas = document.createElement('canvas'); canvas.width = 3000; canvas.height = 2000;
+    const c = canvas.getContext('2d'); c.fillStyle = colour; c.fillRect(0, 0, 3000, 2000);
+    const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'));
+    return new File([blob], name, { type: 'image/png' }); }"""
+
+
+async def photos(p, out):
+    """Photos with a message (agentd 0.31.0); skipped on an older agentd."""
+    status = await p.js("fetch('/api/v1/status').then(r => r.json())")
+    if "photo_models" not in status:
+        print("  skip  photos: this agentd takes none")
+        return
+    await p.js("location.hash = '#/chat/main'")
+    await p.until("document.querySelector('#view-chat').classList.contains('is-ready')")
+    pick_model = """(m) => { const s = document.querySelector('.composer .model'); s.value = m; s.dispatchEvent(new Event('change')); }"""
+    before = status["settings"]["model"]
+    # GLM-5.3 (web-dev's) can't see photos: the paperclip says so.
+    await p.js(f"({pick_model})('zai-org/GLM-5.3')")
+    p.check(await p.until("(() => { const a = document.querySelector('.composer .attach'); return !a.hidden && a.disabled && a.title.includes(\"can't see photos\"); })()"),
+            "a model that can't see photos: the paperclip says so")
+    await p.js(f"({pick_model})('moonshotai/Kimi-K3')")
+    p.check(await p.until("!document.querySelector('.composer .attach').disabled"), "…and Kimi K3 can")
+
+    # Two picked, shrunk on the device and uploaded before Send.
+    await p.js(f"""(async () => {{ const make = {MAKE_PHOTO};
+        const picked = new DataTransfer();
+        picked.items.add(await make('shelf.png', '#c96')); picked.items.add(await make('bench.png', '#69c'));
+        const input = document.querySelector('.composer .attach-input');
+        input.files = picked.files; input.dispatchEvent(new Event('change')); }})()""")
+    p.check(await p.until("document.querySelectorAll('.attachment img').length === 2 && !document.querySelector('.attachment.is-preparing')", 10),
+            "two photos are prepared and uploaded, with thumbnails")
+    p.check(await p.js("!document.querySelector('.composer .send').disabled"), "…and Send is ready")
+    rows = await p.js("document.querySelectorAll('.rows > li').length")
+    await p.js("""(() => { const t = document.querySelector('.composer textarea');
+        t.value = 'Add these to my inventory'; t.dispatchEvent(new Event('input')); })()""")
+    await p.js("document.querySelector('.composer .send').click()")
+    p.check(await p.until("[...document.querySelectorAll('.row-agent')].pop()?.textContent.includes('I can see 2 photos with “Add these to my inventory”')", 15),
+            "the model gets both photos with the words")
+    p.check(await p.js("document.querySelector('.attachments').hidden"), "…and the composer is empty again")
+    p.check(await p.until("(() => { const row = [...document.querySelectorAll('.row-user')].pop(); const imgs = row ? [...row.querySelectorAll('.photos img')] : [];"
+                          " return imgs.length === 2 && imgs.every(i => i.complete && i.naturalWidth > 0) && row.querySelector('.bubble').textContent === 'Add these to my inventory'; })()"),
+            "the message shows its photos from the desktop")
+    sent = await p.js("[...document.querySelectorAll('.row-user')].pop().querySelector('.photos img').naturalWidth")
+    p.check(sent <= 1568, f"…shrunk before sending ({sent} px wide, from 3000)")
+    await p.shot(f"{out}/smoke-photos.png")
+
+    # A follow-up: agentd sends the earlier photos again.
+    await p.js("""(() => { const t = document.querySelector('.composer textarea');
+        t.value = 'The blue one is the bench'; t.dispatchEvent(new Event('input')); })()""")
+    await p.js("document.querySelector('.composer .send').click()")
+    p.check(await p.until("[...document.querySelectorAll('.row-agent')].pop()?.textContent.includes('I can see 2 photos with “The blue one is the bench”')", 15),
+            "a follow-up still has the photos")
+
+    # Pasted, then taken off with its ✕.
+    await p.js(f"""(async () => {{ const make = {MAKE_PHOTO};
+        const pasted = new DataTransfer(); pasted.items.add(await make('paste.png', '#9c6'));
+        document.querySelector('.composer textarea').dispatchEvent(new ClipboardEvent('paste', {{ clipboardData: pasted, bubbles: true, cancelable: true }})); }})()""")
+    p.check(await p.until("document.querySelectorAll('.attachment img').length === 1 && !document.querySelector('.attachment.is-preparing')", 10),
+            "a pasted image is attached")
+    # Photos alone, with no words, are a message.
+    await p.js("document.querySelector('.composer .send').click()")
+    p.check(await p.until("[...document.querySelectorAll('.row-agent')].pop()?.textContent.includes('with no words')", 15),
+            "photos with no words are a message")
+    p.check(await p.js("(() => { const row = [...document.querySelectorAll('.row-user')].pop(); return row.querySelectorAll('.photos img').length === 1 && !row.querySelector('.bubble'); })()"),
+            "…shown as the photo alone")
+    await p.js(f"""(async () => {{ const make = {MAKE_PHOTO};
+        const picked = new DataTransfer(); picked.items.add(await make('extra.png', '#999'));
+        const input = document.querySelector('.composer .attach-input');
+        input.files = picked.files; input.dispatchEvent(new Event('change')); }})()""")
+    await p.until("document.querySelectorAll('.attachment img').length === 1")
+    await p.js("document.querySelector('.attachment-remove').click()")
+    p.check(await p.until("document.querySelector('.attachments').hidden"), "a photo comes off with its ✕")
+
+    # Switched to a model that can't see them, with one waiting: Send waits.
+    await p.js(f"""(async () => {{ const make = {MAKE_PHOTO};
+        const picked = new DataTransfer(); picked.items.add(await make('late.png', '#333'));
+        const input = document.querySelector('.composer .attach-input');
+        input.files = picked.files; input.dispatchEvent(new Event('change')); }})()""")
+    await p.until("document.querySelectorAll('.attachment img').length === 1 && !document.querySelector('.attachment.is-preparing')", 10)
+    await p.js(f"({pick_model})('zai-org/GLM-5.3')")
+    p.check(await p.until("!document.querySelector('.photo-note').hidden && document.querySelector('.composer .send').disabled"),
+            "a model that can't see them holds the photos back, and says why")
+    await p.js("document.querySelector('.attachment-remove').click()")
+    await p.js(f"({pick_model})({json.dumps(before)})")
 
 
 async def conversations(p, out):

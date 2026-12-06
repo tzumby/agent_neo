@@ -11,7 +11,15 @@ struct ChatRow: View, Equatable {
     var body: some View {
         switch item {
         case .user(let message):
-            if message.fromMain { MainAgentBubble(text: message.text) } else { UserBubble(text: message.text) }
+            if message.fromMain {
+                MainAgentBubble(text: message.text)
+            } else {
+                // Its photos above the words (docs/photos.md); photos alone have no bubble.
+                VStack(alignment: .trailing, spacing: 6) {
+                    if !message.images.isEmpty { SentPhotos(ids: message.images) }
+                    if !message.text.isEmpty { UserBubble(text: message.text) }
+                }
+            }
         case .assistant(let message):
             if message.quiet { QuietLine(text: message.text) } else { AssistantMessage(text: message.text) }
         case .report(let report): ReportRow(report: report)

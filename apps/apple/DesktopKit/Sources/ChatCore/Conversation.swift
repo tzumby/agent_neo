@@ -16,6 +16,9 @@ public final class Conversation {
     public private(set) var hasOlder = false
     /// What the user is typing in it, kept while they look at another one.
     public var draft = ""
+    /// The photos the user added to the message they're writing (docs/photos.md),
+    /// each uploaded as soon as it's added.
+    public var photos: [DraftPhoto] = []
     /// Its queued messages as agentd last listed them (GET /sessions), or
     /// answered a send with, until their events come.
     var listed: [QueuedMessage] = []
@@ -139,4 +142,34 @@ public final class Conversation {
         if timeline.stopping { rebuilt.markStopping() }
         timeline = rebuilt
     }
+}
+
+/// A photo added to the message being written: shrunk on the device, then
+/// uploaded (`id` once the desktop has it).
+public struct DraftPhoto: Identifiable, Sendable, Equatable {
+    public let id = UUID()
+    /// The JPEG that's sent, also the thumbnail.
+    public var jpeg: Data?
+    /// The desktop's id for it, once uploaded.
+    public var uploaded: String?
+
+    public var ready: Bool { uploaded != nil }
+
+    public init(jpeg: Data? = nil, uploaded: String? = nil) {
+        self.jpeg = jpeg
+        self.uploaded = uploaded
+    }
+}
+
+extension Conversation {
+    /// Changes one of its photos, if it's still there (it may have been taken off).
+    func update(_ photo: DraftPhoto.ID, _ change: (inout DraftPhoto) -> Void) {
+        guard let at = photos.firstIndex(where: { $0.id == photo }) else { return }
+        change(&photos[at])
+    }
+
+    /// The ids of its photos that are uploaded, for the message.
+    public var readyPhotos: [String] { photos.compactMap(\.uploaded) }
+    /// Some are still being prepared or uploaded: Send waits.
+    public var preparingPhotos: Bool { photos.contains { !$0.ready } }
 }

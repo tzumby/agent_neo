@@ -248,9 +248,13 @@ public struct AgentStatus: Decodable, Sendable, Equatable {
     public let modelProviders: [ModelProvider]?
     /// The chat model's provider when it has no key yet: the app asks for one.
     public let needsModelKey: ProviderRef?
+    /// The models that see the photos a message brings (agentd 0.31.0,
+    /// docs/photos.md); nil on an older desktop, which takes none.
+    public var photoModels: [String]? = nil
 
     enum CodingKeys: String, CodingKey {
         case desktop, busy, settings, version, stage, sessions, budget
+        case photoModels = "photo_models"
         case lastSeq = "last_seq"
         case knownModels = "known_models"
         case shellTool = "shell_tool"
@@ -264,6 +268,12 @@ public struct AgentStatus: Decodable, Sendable, Equatable {
     public func provider(of model: String) -> ModelProvider? {
         modelProviders?.first { $0.models.contains(model) || $0.helper == model }
     }
+
+    /// The desktop takes photos with a message (agentd 0.31.0).
+    public var takesPhotos: Bool { photoModels != nil }
+
+    /// The chat model sees them: the composer offers to attach one.
+    public var seesPhotos: Bool { photoModels?.contains(settings.model) == true }
 }
 
 /// A page of the event log, oldest first (GET /api/v1/events/page).
@@ -522,6 +532,18 @@ public struct AgentClient: Sendable {
     @discardableResult
     public func resolve(action id: String, done: Bool) async throws -> Sent {
         try await post("/api/v1/actions/\(id)", body: ["choice": done ? "done" : "skip"])
+    }
+
+    /// Uploads a photo for a message (agentd 0.31.0, docs/photos.md): a JPEG
+    /// the app has shrunk (`Photos.jpeg`). Its id goes in the message's `images`.
+    public func upload(photo jpeg: Data) async throws -> String {
+        var request = URLRequest(url: baseURL.appending(path: "/api/v1/uploads"))
+        request.httpMethod = "POST"
+        request.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
+        let (data, response) = try await session.upload(for: request, from: jpeg)
+        try Self.check(response, data)
+        struct Uploaded: Decodable { let id: String }
+        return try JSONDecoder().decode(Uploaded.self, from: data).id
     }
 
     /// Stops `main`'s task (agentd 0.16.0 also drops its queued messages).

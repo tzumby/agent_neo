@@ -63,6 +63,7 @@ const ICONS = {
   trash: "M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12M10 11v5M14 11v5",
   terminal: "M4 5h16v14H4zM8 10l3 2-3 2M13 15h3",
   download: "M12 4v11M7 10l5 5 5-5M5 20h14",
+  attach: "M20 11.5 12.4 19a5 5 0 0 1-7.1-7.1l7.9-7.8a3.3 3.3 0 0 1 4.7 4.7l-7.9 7.8a1.7 1.7 0 0 1-2.4-2.4l7.2-7.1",
 };
 
 export function icon(name, className = "icon") {

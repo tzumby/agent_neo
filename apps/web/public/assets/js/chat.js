@@ -12,6 +12,7 @@ import { modelName } from "./usage.js";
 import { keyLabel, modelKeyForm, savedWords } from "./modelkeys.js";
 import { parse, render, safeHref } from "./markdown.js";
 import { busyButton, fill, h, icon, time, when } from "./dom.js";
+import { PER_MESSAGE, desktopTakesPhotos, imageFiles, modelSeesPhotos, photoUrl, shrink } from "./photos.js";
 import {
   PLAN_MAX_STEPS, PLAN_NOTE_LENGTH, PLAN_STEP_LENGTH, andList, appStepWords, clickTarget, coveredWords, duration, megabytes,
   jobState, planAnswer, planCovers, planPhrases, planProblem, rowKey, stepNeeds, withoutNeed, workingFor,
@@ -200,7 +201,9 @@ function renderRow(item, ctx) {
         return h("li", { class: "row row-user row-from-main" },
           h("p", { class: "from-main" }, "From the main agent"), h("div", { class: "bubble" }, item.text));
       }
-      return h("li", { class: "row row-user" }, h("div", { class: "bubble" }, item.text));
+      return h("li", { class: "row row-user" },
+        photoStrip(item.images),
+        item.text ? h("div", { class: "bubble" }, item.text) : null);
     case "assistant":
       return h("li", { class: "row row-agent" }, answer(item.text));
     case "report":
@@ -229,8 +232,17 @@ function queuedRow(item, store) {
   const place = item.of > 1 ? `Queued · ${item.position} of ${item.of}` : "Queued";
   return h("li", { class: "row row-user row-queued", dataset: { key: `queued-${item.id}` } },
     h("div", { class: "queued" },
-      h("div", { class: "bubble" }, item.text),
+      photoStrip(item.images),
+      item.text ? h("div", { class: "bubble" }, item.text) : null,
       h("p", { class: "queued-meta" }, icon("clock"), h("span", null, place), remove)));
+}
+
+/** The photos a message came with, each opening full size. */
+function photoStrip(ids) {
+  if (!ids?.length) return null;
+  return h("div", { class: `photos${ids.length === 1 ? " is-one" : ""}` },
+    ids.map((id) => h("a", { class: "photo", href: photoUrl(id), target: "_blank", rel: "noopener" },
+      h("img", { src: photoUrl(id), alt: "A photo you sent", loading: "lazy" }))));
 }
 
 function answer(text, className = "answer md") {
@@ -925,13 +937,77 @@ function mountComposer(store, view, { openKeys, onSent }) {
   const archivedNote = form.querySelector(".archived-note");
   const modelKeyNote = form.querySelector(".model-key-note");
   const box = form.querySelector(".box");
+  const attach = form.querySelector(".attach");
+  const picker = form.querySelector(".attach-input");
+  const tray = form.querySelector(".attachments");
+  const photoNote = form.querySelector(".photo-note");
   let modelKeyFor = null; // the provider the note asks a key for
   let allowKey = null; // the key the person chose to send anyway
   const drafts = new Map(); // conversation → what was typed there
+  // Conversation → the photos added there (docs/photos.md): each
+  // {preview, id, state: "preparing" | "ready"}, uploaded as soon as added.
+  const photoDrafts = new Map();
   let draftFor = store.currentId;
+  let photos = [];
 
   send.replaceChildren(icon("send"));
   stop.replaceChildren(icon("stop"));
+  attach.replaceChildren(icon("attach"));
+
+  const ready = () => photos.filter((p) => p.state === "ready").map((p) => p.id);
+  const preparing = () => photos.some((p) => p.state !== "ready");
+  const hasMessage = () => Boolean(input.value.trim()) || photos.length > 0;
+
+  /** Shrinks and uploads what was picked, pasted or dropped, into this conversation's photos. */
+  async function addPhotos(files) {
+    const images = imageFiles(files);
+    if (!images.length) return;
+    const room = PER_MESSAGE - photos.length;
+    if (images.length > room) store.notice(`A message takes ${PER_MESSAGE} photos at most.`);
+    const list = photos; // this conversation's, even if another is opened meanwhile
+    const added = images.slice(0, Math.max(0, room)).map(() => ({ preview: null, id: null, state: "preparing" }));
+    list.push(...added);
+    renderTray();
+    update();
+    await Promise.all(images.slice(0, added.length).map(async (file, i) => {
+      const photo = added[i];
+      try {
+        const blob = await shrink(file);
+        photo.preview = URL.createObjectURL(blob);
+        renderTray();
+        const { id } = await store.api.upload(blob);
+        photo.id = id;
+        photo.state = "ready";
+      } catch (error) {
+        removePhoto(list, photo);
+        store.notice(error.message);
+      }
+      renderTray();
+      update();
+    }));
+  }
+
+  function removePhoto(list, photo) {
+    const at = list.indexOf(photo);
+    if (at >= 0) list.splice(at, 1);
+    if (photo.preview) URL.revokeObjectURL(photo.preview);
+  }
+
+  function renderTray() {
+    tray.hidden = photos.length === 0;
+    tray.replaceChildren(...photos.map((photo, i) => {
+      const remove = h("button", { class: "attachment-remove", type: "button", "aria-label": `Remove photo ${i + 1}`, title: "Remove" }, icon("close"));
+      remove.addEventListener("click", () => {
+        removePhoto(photos, photo);
+        renderTray();
+        update();
+      });
+      return h("div", { class: `attachment${photo.state === "ready" ? "" : " is-preparing"}` },
+        photo.preview ? h("img", { src: photo.preview, alt: `Photo ${i + 1}` }) : null,
+        photo.state === "ready" ? null : h("span", { class: "attachment-spinner", "aria-label": "Uploading" }),
+        remove);
+    }));
+  }
 
   function autosize() {
     input.style.height = "auto";
@@ -986,11 +1062,14 @@ function mountComposer(store, view, { openKeys, onSent }) {
   function swapDraft() {
     if (store.currentId === draftFor) return;
     drafts.set(draftFor, input.value);
+    photoDrafts.set(draftFor, photos);
     draftFor = store.currentId;
     input.value = drafts.get(draftFor) || "";
+    photos = photoDrafts.get(draftFor) || [];
     allowKey = null;
     autosize();
     showKeyNote();
+    renderTray();
   }
 
   function update() {
@@ -1001,8 +1080,17 @@ function mountComposer(store, view, { openKeys, onSent }) {
     const queued = store.queue().length;
     // Sent while it works, a message queues (an older desktop would refuse it).
     const needsKey = store.status?.needs_model_key || null;
-    send.hidden = busy && (older || !input.value.trim());
-    send.disabled = offline || !input.value.trim() || Boolean(needsKey);
+    // Photos (agentd 0.31.0), for a model that sees them.
+    const sees = modelSeesPhotos(store.status);
+    const modelLabel = modelName(store.status?.settings?.model || "") || "This model";
+    attach.hidden = older || !desktopTakesPhotos(store.status);
+    attach.disabled = offline || !sees || photos.length >= PER_MESSAGE;
+    attach.title = !sees ? `${modelLabel} can't see photos: pick another model to attach one` : "Attach photos";
+    attach.setAttribute("aria-label", attach.title);
+    photoNote.hidden = photos.length === 0 || sees;
+    photoNote.textContent = `${modelLabel} can't see photos. Pick a model that can, or remove them.`;
+    send.hidden = busy && (older || !hasMessage());
+    send.disabled = offline || !hasMessage() || preparing() || (photos.length > 0 && !sees) || Boolean(needsKey);
     stop.hidden = !busy;
     stop.classList.toggle("is-alone", send.hidden);
     stop.disabled = offline || store.stopping;
@@ -1034,7 +1122,9 @@ function mountComposer(store, view, { openKeys, onSent }) {
 
   async function submit() {
     const text = input.value.trim();
-    if (!text || store.connection !== "live" || send.hidden) return;
+    if (!hasMessage() || store.connection !== "live" || send.hidden) return;
+    // Still uploading, or for a model that can't see them: Send says so (disabled).
+    if (preparing() || (photos.length > 0 && !modelSeesPhotos(store.status))) return;
     const found = findKey(text);
     if (found && found.value !== allowKey) {
       showKeyNote();
@@ -1042,10 +1132,13 @@ function mountComposer(store, view, { openKeys, onSent }) {
     }
     send.disabled = true;
     const to = store.currentId;
-    if (await store.send(text)) {
+    const sent = photos;
+    if (await store.send(text, ready())) {
       // Switched away meanwhile: that conversation's draft was this message.
       if (store.currentId === to) input.value = "";
       else drafts.set(to, "");
+      for (const photo of [...sent]) removePhoto(sent, photo);
+      renderTray();
       allowKey = null;
       autosize();
       onSent();
@@ -1062,6 +1155,33 @@ function mountComposer(store, view, { openKeys, onSent }) {
     autosize();
     showKeyNote();
     update();
+  });
+  attach.addEventListener("click", () => picker.click());
+  picker.addEventListener("change", () => {
+    addPhotos(picker.files);
+    picker.value = ""; // the same photo can be picked again
+  });
+  // A pasted image is attached; pasted text still goes in the box.
+  input.addEventListener("paste", (event) => {
+    if (attach.hidden || attach.disabled) return;
+    const files = imageFiles(event.clipboardData?.files);
+    if (!files.length) return;
+    if (!event.clipboardData.types.includes("text/plain")) event.preventDefault();
+    addPhotos(files);
+  });
+  form.addEventListener("dragover", (event) => {
+    if (attach.hidden || attach.disabled || !event.dataTransfer?.types.includes("Files")) return;
+    event.preventDefault();
+    box.classList.add("is-dropping");
+  });
+  form.addEventListener("dragleave", (event) => {
+    if (!form.contains(event.relatedTarget)) box.classList.remove("is-dropping");
+  });
+  form.addEventListener("drop", (event) => {
+    box.classList.remove("is-dropping");
+    if (attach.hidden || attach.disabled) return;
+    event.preventDefault();
+    addPhotos(event.dataTransfer?.files);
   });
   input.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {

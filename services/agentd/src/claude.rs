@@ -724,4 +724,27 @@ mod tests {
         assert_eq!(roles, ["user", "assistant", "user"]);
         assert_eq!(alone["messages"][2]["content"][0]["tool_use_id"], "c");
     }
+
+    #[test]
+    fn the_users_photos_and_words_go_as_one_turn_photos_first() {
+        let mut photos = crate::photos::message(&["ab".repeat(16)], true);
+        photos["content"][1] =
+            json!({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}});
+        let body = json!({
+            "model": "claude-opus-5-5", "max_tokens": 1000,
+            "messages": [
+                {"role": "system", "content": "You are an assistant."},
+                photos,
+                {"role": "user", "content": "Add these to my inventory"},
+            ],
+        });
+        let out = request(&body);
+        let messages = out["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        let blocks = messages[0]["content"].as_array().unwrap();
+        let kinds: Vec<&str> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["text", "image", "text"]);
+        assert_eq!(blocks[1]["source"]["media_type"], "image/jpeg");
+        assert_eq!(blocks[2]["text"], "Add these to my inventory");
+    }
 }

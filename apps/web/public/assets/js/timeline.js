@@ -9,6 +9,8 @@
 // Pure: apply events in order. Replaying the later part of the log gives the
 // chat of that part, so pages can be loaded from the newest.
 
+import { photoIds } from "./photos.js";
+
 /** The event kinds it reads: the app asks agentd for these only. */
 export const KINDS = [
   "message", "image", "task.started", "task.paused", "task.resumed", "task.stopping", "task.finished",
@@ -314,7 +316,7 @@ export class Timeline {
             this.items.push({ type: "report", id: event.seq, task, schedule, instructions: text, ts: event.ts, answer: null });
           } else {
             // A job's message is the main agent's, not the person's.
-            this.items.push({ type: "user", id: event.seq, text, task, fromMain: d.from === "main" });
+            this.items.push({ type: "user", id: event.seq, text, task, fromMain: d.from === "main", images: photoIds(d.images) });
           }
         } else {
           const quiet = d.quiet === true && isOneLine(text);
@@ -497,7 +499,7 @@ export class Timeline {
       case "message.queued": {
         const id = str(d.id);
         if (id && !this.unqueued.has(id)) {
-          this.queued.set(id, { id, text: str(d.text), by: d.by ?? null, created: num(d.created) });
+          this.queued.set(id, { id, text: str(d.text), by: d.by ?? null, created: num(d.created), images: photoIds(d.images) });
         }
         break;
       }
@@ -546,7 +548,7 @@ export class Timeline {
     for (const q of listed) {
       const id = typeof q?.id === "string" ? q.id : "";
       if (id && !all.has(id) && !this.unqueued.has(id)) {
-        all.set(id, { id, text: str(q.text), by: q.by ?? null, created: num(q.created) });
+        all.set(id, { id, text: str(q.text), by: q.by ?? null, created: num(q.created), images: photoIds(q.images) });
       }
     }
     const items = [...all.values()].sort((a, b) => a.created - b.created);

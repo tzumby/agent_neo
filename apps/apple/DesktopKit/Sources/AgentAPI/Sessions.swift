@@ -115,15 +115,18 @@ public struct QueuedMessage: Decodable, Sendable, Equatable, Identifiable, Hasha
     /// Who sent it (the device or browser).
     public let by: String?
     public let created: Date
+    /// The photos it came with, by id (agentd 0.31.0).
+    public var images: [String] = []
 
-    public init(id: String, text: String, by: String? = nil, created: Date = .now) {
+    public init(id: String, text: String, by: String? = nil, created: Date = .now, images: [String] = []) {
         self.id = id
         self.text = text
         self.by = by
         self.created = created
+        self.images = images
     }
 
-    enum CodingKeys: String, CodingKey { case id, text, by, created }
+    enum CodingKeys: String, CodingKey { case id, text, by, created, images }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -131,7 +134,19 @@ public struct QueuedMessage: Decodable, Sendable, Equatable, Identifiable, Hasha
         text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
         by = try c.decodeIfPresent(String.self, forKey: .by)
         created = Date(timeIntervalSince1970: try c.decodeIfPresent(Double.self, forKey: .created) ?? 0)
+        images = PhotoID.valid(try c.decodeIfPresent([String].self, forKey: .images) ?? [])
     }
+}
+
+/// The ids agentd gives photos and screenshots (32 hex digits): anything
+/// else in an event is dropped rather than asked for.
+public enum PhotoID {
+    public static func valid(_ ids: [String]) -> [String] {
+        ids.filter { $0.count == 32 && $0.allSatisfy(\.isHexDigit) }
+    }
+
+    /// Where the desktop serves one.
+    public static func path(_ id: String) -> String { "/api/v1/images/\(id)" }
 }
 
 /// GET /api/v1/sessions.
@@ -283,8 +298,10 @@ extension AgentClient {
     /// Sends a message to a conversation: it starts a task, or queues behind
     /// the one running (404: the conversation is archived or deleted).
     @discardableResult
-    public func send(_ text: String, session id: String, timeZone: TimeZone = .current) async throws -> Sent {
-        try await post("/api/v1/sessions/\(id)/messages", body: NewMessage(text, timeZone))
+    public func send(_ text: String, session id: String, images: [String] = [], timeZone: TimeZone = .current)
+        async throws -> Sent
+    {
+        try await post("/api/v1/sessions/\(id)/messages", body: NewMessage(text, timeZone, images: images))
     }
 
     /// Takes a queued message out of the queue. 404 when it's gone already
@@ -305,15 +322,19 @@ struct NewMessage: Encodable {
     let text: String
     let timezone: String
     let utcOffset: Int
+    /// Photos uploaded for it (agentd 0.31.0): left out when there are none,
+    /// so an older desktop gets what it knows.
+    let images: [String]?
 
-    init(_ text: String, _ timeZone: TimeZone) {
+    init(_ text: String, _ timeZone: TimeZone, images: [String] = []) {
         self.text = text
         timezone = timeZone.identifier
         utcOffset = timeZone.secondsFromGMT()
+        self.images = images.isEmpty ? nil : images
     }
 
     enum CodingKeys: String, CodingKey {
-        case text, timezone
+        case text, timezone, images
         case utcOffset = "utc_offset"
     }
 }

@@ -112,6 +112,11 @@ public struct ChatTimeline: Sendable, Equatable {
     /// The queued messages to show: the ones the events queued, then any that
     /// agentd listed (GET /sessions, or the answer to a send) and no event
     /// has queued or unqueued yet, e.g. queued before the oldest page loaded.
+    /// A message's photo ids, only the ones agentd makes.
+    static func photos(_ value: JSONValue?) -> [String] {
+        PhotoID.valid(value?.array?.compactMap(\.string) ?? [])
+    }
+
     public func queue(merging listed: [QueuedMessage]) -> [QueuedMessage] {
         let known = unqueued.union(queued.map(\.id))
         let extra = listed.filter { !known.contains($0.id) }
@@ -170,7 +175,10 @@ public struct ChatTimeline: Sendable, Equatable {
                 } else {
                     // A job's message is the main agent's, not the user's.
                     items.append(
-                        .user(Message(id: event.seq, text: text, task: task, fromMain: data["from"]?.string == "main")))
+                        .user(
+                            Message(
+                                id: event.seq, text: text, task: task, fromMain: data["from"]?.string == "main",
+                                images: Self.photos(data["images"]))))
                 }
             } else {
                 // A scheduled run that found nothing: one quiet line, when it
@@ -329,7 +337,8 @@ public struct ChatTimeline: Sendable, Equatable {
             let created = data["created"]?.double.map(Date.init(timeIntervalSince1970:)) ?? Self.agentDate(event.ts)
             queued.append(
                 QueuedMessage(
-                    id: id, text: data["text"]?.string ?? "", by: data["by"]?.string, created: created ?? .distantPast))
+                    id: id, text: data["text"]?.string ?? "", by: data["by"]?.string, created: created ?? .distantPast,
+                    images: Self.photos(data["images"])))
         case "message.unqueued":
             // Started (its message follows), removed, or dropped by Stop.
             guard let id = data["id"]?.string else { break }
@@ -431,6 +440,8 @@ public struct Message: Sendable, Equatable {
     public var quiet = false
     /// A job's message: the main agent's words, not the user's.
     public var fromMain = false
+    /// The photos the user sent with it, by id (docs/photos.md).
+    public var images: [String] = []
 
     /// "Nothing new since 8:00." rather than a report: a single short line.
     static func isOneLine(_ text: String) -> Bool {

@@ -24,6 +24,8 @@ last user message, with no real model and no key.
   Research, passing a site along: after outside content, an agent card
 - "wait for research": gives Research a job and waits for its answer (which
   takes Research six seconds), then carries on with it
+- photos (docs/photos.md; pick Kimi K3 first, as GLM-5.3 can't see them):
+  says how many it was sent, and the words that came with them
 - anything else: a Markdown answer with a table, a list and code
 
 It also answers agentd's supervisor (a system prompt starting "(agentd
@@ -166,6 +168,19 @@ def reply(messages, tools=(), body=None):
     # asked for them had got to (its plan and calls), which isn't a request.
     text = (text or "").split("\n\n(agentd)")[0].lower()
     after_tool = messages and messages[-1].get("role") == "tool"
+    # Photos (docs/photos.md): how many came, this message's and earlier ones
+    # agentd still attaches, so a follow-up shows they're kept.
+    photos = sum(
+        1 for m in messages if isinstance(m.get("content"), list)
+        for part in m["content"] if isinstance(part, dict) and part.get("type") == "image_url"
+    )
+    if photos and not after_tool:
+        said = request.get("content") if isinstance(request.get("content"), str) else ""
+        words = f" with “{said.strip()}”" if said and not said.startswith("(agentd)") else " with no words"
+        return {"role": "assistant", "content": (
+            f"I can see {photos} photo{'' if photos == 1 else 's'}{words}. "
+            "(This is the stand-in model: it can't tell what's in them.)"
+        )}
     if "long job" in text:
         return long_job(messages, str(last_user.get("content", "")))
     # agentd asked to plan before the first card: this is the only thing that

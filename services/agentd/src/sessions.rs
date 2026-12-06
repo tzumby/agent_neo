@@ -101,7 +101,8 @@ struct Facts {
 
 impl Agent {
     /// A message for a conversation: starts its task, or queues it (§2.1 of
-    /// docs/conversations-and-usage.md).
+    /// docs/conversations-and-usage.md). The API's goes by `post_photos`.
+    #[cfg(test)]
     pub fn post(
         self: &Arc<Self>,
         session: &str,
@@ -109,6 +110,18 @@ impl Agent {
         by: Option<String>,
     ) -> Result<Posted, PostError> {
         self.post_to(session, text, by, None, None)
+    }
+
+    /// `post`, with the photos the user attached (docs/photos.md), uploaded
+    /// already: checked by the caller (api.rs).
+    pub fn post_photos(
+        self: &Arc<Self>,
+        session: &str,
+        text: String,
+        images: Vec<String>,
+        by: Option<String>,
+    ) -> Result<Posted, PostError> {
+        self.deliver(session, text, images, by, None, None)
     }
 
     /// `post`; `tab`: the window it carries on in ("I'm done" after a
@@ -123,13 +136,30 @@ impl Agent {
         tab: Option<String>,
         carry: Option<String>,
     ) -> Result<Posted, PostError> {
+        self.deliver(session, text, Vec::new(), by, tab, carry)
+    }
+
+    fn deliver(
+        self: &Arc<Self>,
+        session: &str,
+        text: String,
+        images: Vec<String>,
+        by: Option<String>,
+        tab: Option<String>,
+        carry: Option<String>,
+    ) -> Result<Posted, PostError> {
         let row = match self.store.session(session) {
             Ok(Some(row)) if row.deleted.is_none() && !row.archived => row,
             Ok(_) => return Err(PostError::NotFound),
             Err(err) => return Err(PostError::Failed(err)),
         };
         if row.title.is_empty() {
-            self.retitle(session, &title_from(&self.secrets.redact(&text)));
+            let title = if text.trim().is_empty() {
+                crate::photos::label(images.len())
+            } else {
+                title_from(&self.secrets.redact(&text))
+            };
+            self.retitle(session, &title);
         }
         // A card nobody answered for a day can't be resumed: it mustn't hold
         // this message back.
@@ -137,7 +167,8 @@ impl Agent {
         // A memory command isn't a task for the model: it costs nothing and
         // leaves a card waiting, so neither the limit nor the budget holds
         // it back. It still waits behind a running task or queued messages.
-        let memory_command = self.is_memory_command(&text, by.as_deref());
+        // With photos, it's for the model, whatever the words.
+        let memory_command = images.is_empty() && self.is_memory_command(&text, by.as_deref());
         if !memory_command && let Some(provider) = self.needs_model_key() {
             return Err(PostError::NeedsKey(provider));
         }
@@ -166,7 +197,7 @@ impl Agent {
             if let Some(tab) = &tab {
                 self.adopt_window(session, tab);
             }
-            self.spawn_task(task.clone(), text, by, session.to_string(), carry);
+            self.spawn_task(task.clone(), text, images, by, session.to_string(), carry);
             return Ok(Posted::Started(task));
         }
         let id = short_id();
@@ -176,6 +207,7 @@ impl Agent {
                 &id,
                 session,
                 &text,
+                &images,
                 by.as_deref(),
                 tab.as_deref(),
                 carry.as_deref(),
@@ -184,10 +216,11 @@ impl Agent {
             .map_err(PostError::Failed)?;
         drop(lanes);
         tracing::info!(%session, queued = %id, position, "message queued");
-        self.emit(
-            "message.queued",
-            json!({"session": session, "id": id, "text": text, "by": by, "created": now, "position": position}),
-        );
+        let mut queued = json!({"session": session, "id": id, "text": text, "by": by, "created": now, "position": position});
+        if !images.is_empty() {
+            queued["images"] = json!(images);
+        }
+        self.emit("message.queued", queued);
         Ok(Posted::Queued { id, position })
     }
 
@@ -250,7 +283,7 @@ impl Agent {
             if let Some(tab) = &next.tab {
                 self.adopt_window(&next.session, tab);
             }
-            self.spawn_task(task, next.text, next.by, next.session, next.carry);
+            self.spawn_task(task, next.text, next.images, next.by, next.session, next.carry);
         }
     }
 
@@ -534,8 +567,9 @@ impl Agent {
             }
             // Before its cards go with it.
             self.close_windows(&row);
-            self.store.delete_session(id, unix_now())?;
+            let photos = self.store.delete_session(id, unix_now())?;
             lanes.remove(id);
+            self.delete_photos(&photos);
         }
         tracing::info!(session = %id, "conversation deleted");
         self.emit("session.deleted", json!({"id": id}));

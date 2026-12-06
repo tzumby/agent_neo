@@ -19,6 +19,7 @@ mod guard;
 mod llm;
 mod memory;
 mod notify;
+mod photos;
 mod plan;
 mod policy;
 mod schedule;

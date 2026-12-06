@@ -688,32 +688,75 @@ public final class ChatStore {
     // MARK: Commands
 
     /// Sends a message to the conversation on screen.
-    public func send(_ text: String, client: AgentClient) async {
-        await send(text, to: selected, client: client)
+    @discardableResult
+    public func send(_ text: String, images: [String] = [], client: AgentClient) async -> Bool {
+        await send(text, images: images, to: selected, client: client)
     }
 
-    /// Sends a message: it starts a task, or (agentd 0.16.0) waits its turn
-    /// behind the one running, shown as a queued bubble at once.
-    public func send(_ text: String, to id: String, client: AgentClient) async {
+    /// Sends a message, with the ids of the photos uploaded for it: it starts
+    /// a task, or (agentd 0.16.0) waits its turn behind the one running,
+    /// shown as a queued bubble at once. Whether it went.
+    @discardableResult
+    public func send(_ text: String, images: [String] = [], to id: String, client: AgentClient) async -> Bool {
         let chat = conversation(id)
         do {
             let sent =
-                conversationsAvailable == true ? try await client.send(text, session: id) : try await client.send(text)
+                conversationsAvailable == true
+                ? try await client.send(text, session: id, images: images) : try await client.send(text)
             if case .queued(let queued, _) = sent {
-                chat.list(queued: QueuedMessage(id: queued, text: text))
+                chat.list(queued: QueuedMessage(id: queued, text: text, images: images))
             }
+            return true
         } catch let error as AgentError where error.statusCode == 404 && conversationsAvailable == true {
             notice = "This conversation was archived or deleted on another device."
         } catch let error as AgentError where error.statusCode == 409 {
             // agentd 0.20.0: no key for the chat model's provider yet. The
             // message waits in the composer while the chat asks for the key.
             await refreshStatus(client: client)
-            guard status?.needsModelKey != nil else { return handle(error) }
+            guard status?.needsModelKey != nil else {
+                handle(error)
+                return false
+            }
             if chat.draft.isEmpty { chat.draft = text }
             notice = Self.message(error)
         } catch {
             handle(error)
         }
+        return false
+    }
+
+    /// Adds photos (as picked, pasted or dropped: HEIC, JPEG, PNG…) to the
+    /// message being written in a conversation: each is shrunk off the main
+    /// thread, then uploaded (docs/photos.md). One that can't be read or
+    /// uploaded comes off again, with a notice.
+    public func attach(_ images: [Data], to id: String, client: AgentClient) async {
+        let chat = conversation(id)
+        let room = max(0, Photos.perMessage - chat.photos.count)
+        if images.count > room { notice = "A message takes \(Photos.perMessage) photos at most." }
+        // Each shows at once, as a placeholder; then they're done one by one
+        // (small uploads: a few hundred kB each).
+        var jobs: [(DraftPhoto.ID, Data)] = []
+        for image in images.prefix(room) {
+            let photo = DraftPhoto()
+            chat.photos.append(photo)
+            jobs.append((photo.id, image))
+        }
+        for (photo, image) in jobs {
+            do {
+                let jpeg = try await Task.detached(priority: .userInitiated) { try Photos.jpeg(from: image) }.value
+                chat.update(photo) { $0.jpeg = jpeg }
+                let uploaded = try await client.upload(photo: jpeg)
+                chat.update(photo) { $0.uploaded = uploaded }
+            } catch {
+                chat.photos.removeAll { $0.id == photo }
+                notice = Self.message(error)
+            }
+        }
+    }
+
+    /// Takes a photo off the message being written (its ✕).
+    public func detach(_ photo: DraftPhoto.ID, from id: String) {
+        conversation(id).photos.removeAll { $0.id == photo }
     }
 
     /// Takes a queued message out of the queue (its ✕). Gone already

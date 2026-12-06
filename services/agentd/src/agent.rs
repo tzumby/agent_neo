@@ -1764,13 +1764,14 @@ impl Agent {
         self: &Arc<Self>,
         task: String,
         text: String,
+        images: Vec<String>,
         by: Option<String>,
         session: String,
         carry: Option<String>,
     ) {
         let agent = self.clone();
         let (id, lane) = (task.clone(), session.clone());
-        let run = tokio::spawn(async move { agent.run(task, text, by, None, session, carry).await });
+        let run = tokio::spawn(async move { agent.run(task, text, images, by, None, session, carry).await });
         self.watch_task(id, lane, run);
     }
 
@@ -1849,10 +1850,15 @@ impl Agent {
         let task = queued.id.clone();
         // A panic (a bug in agentd) ends the run as an error rather than
         // the background worker.
-        let run = tokio::spawn(
-            self.clone()
-                .run(queued.id, prompt, None, Some(schedule), session, None),
-        );
+        let run = tokio::spawn(self.clone().run(
+            queued.id,
+            prompt,
+            Vec::new(),
+            None,
+            Some(schedule),
+            session,
+            None,
+        ));
         if let Err(err) = run.await
             && err.is_panic()
         {
@@ -2457,10 +2463,33 @@ impl Agent {
         Ok(posted)
     }
 
-    fn save_image(&self, jpeg: &[u8]) -> Result<String> {
+    pub(crate) fn save_image(&self, jpeg: &[u8]) -> Result<String> {
         let id = uuid::Uuid::new_v4().simple().to_string();
         std::fs::write(self.cfg.state_dir.join("images").join(format!("{id}.jpg")), jpeg)?;
         Ok(id)
+    }
+
+    /// Whether a saved image is there (a photo a message names).
+    pub(crate) fn has_image(&self, id: &str) -> bool {
+        crate::photos::valid_id(id)
+            && self
+                .cfg
+                .state_dir
+                .join("images")
+                .join(format!("{id}.jpg"))
+                .is_file()
+    }
+
+    /// Removes the photos of a conversation that's gone (docs/photos.md).
+    pub(crate) fn delete_photos(&self, ids: &[String]) {
+        for id in ids.iter().filter(|id| crate::photos::valid_id(id)) {
+            let path = self.cfg.state_dir.join("images").join(format!("{id}.jpg"));
+            if let Err(err) = std::fs::remove_file(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%err, photo = %id, "couldn't delete a photo");
+            }
+        }
     }
 
     // --- A task ------------------------------------------------------------------
@@ -2469,10 +2498,12 @@ impl Agent {
     /// or a scheduled run (beside the lanes). `carry`: for "I'm done" or
     /// "Skip" on an Action needed card, what the task that asked for the
     /// user left there (`Carry`).
+    #[allow(clippy::too_many_arguments)]
     async fn run(
         self: Arc<Self>,
         task_id: String,
         text: String,
+        images: Vec<String>,
         by: Option<String>,
         scheduled: Option<Schedule>,
         session: String,
@@ -2487,8 +2518,7 @@ impl Agent {
         // A job the main agent gave this agent (§6): its message is never
         // the user's, so never a memory command (it comes with no caller).
         let job = carry.as_deref().filter(|_| scheduled.is_none()).and_then(Job::of);
-        let memory_command = scheduled
-            .is_none()
+        let memory_command = (scheduled.is_none() && images.is_empty())
             .then(|| MemoryCommand::from_authenticated_chat(&text, &self.cfg.listen, by.as_deref()))
             .flatten();
         // A key the user pasted into the chat after all: the model sees its name only.
@@ -2532,7 +2562,18 @@ impl Agent {
                      reads your answer here.\n\n{text}"
                 ),
             ),
+            // Photos with no words (docs/photos.md): the chat shows the
+            // photos, and the model is told there's nothing more.
+            None if text.is_empty() && !images.is_empty() => {
+                (text.clone(), crate::photos::PHOTOS_ONLY.to_string())
+            }
             None => (text.clone(), text.clone()),
+        };
+        // Where a line of text stands for the message: the run's request.
+        let request = if text.is_empty() && !images.is_empty() {
+            crate::photos::label(images.len())
+        } else {
+            text.clone()
         };
         // "I'm done" or "Skip": the model also hears where the task that
         // asked for the user had got to. The chat and the history show the
@@ -2549,7 +2590,7 @@ impl Agent {
         // report, when it ends (finish): never in the middle of the user's
         // conversation.
         if scheduled.is_none() {
-            self.open_thread(&session, &for_history);
+            self.open_thread(&session, &for_history, &images);
         }
         let by_label = by
             .clone()
@@ -2565,7 +2606,7 @@ impl Agent {
             && let Err(err) = self.store.start_run_in(
                 &session,
                 &task_id,
-                &text,
+                &request,
                 by_label.as_deref(),
                 &settings.model,
                 &self.policy_version(),
@@ -2579,6 +2620,9 @@ impl Agent {
                 let mut message = json!({"role": "user", "text": text, "task": task_id, "by": by});
                 if job.is_some() {
                     message["from"] = json!(MAIN);
+                }
+                if !images.is_empty() {
+                    message["images"] = json!(images);
                 }
                 self.emit("message", message);
                 self.emit("task.started", json!({"task": task_id, "model": settings.model}));
@@ -2594,13 +2638,43 @@ impl Agent {
         }
         tracing::info!(task = %task_id, model = %settings.model, by = ?by_label, %session, "task started");
 
+        // The user's photos (docs/photos.md): this message's, then the
+        // earlier messages', newest first, up to photos::ATTACHED; older ones
+        // are a line of text. Settled here, so every call of the task sends
+        // the same conversation.
+        let mut room = crate::photos::ATTACHED.saturating_sub(images.len());
+        let mut attach_earlier = vec![false; history.len()];
+        for (at, entry) in history
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, h)| !h.images.is_empty())
+        {
+            if entry.images.len() <= room {
+                room -= entry.images.len();
+                attach_earlier[at] = true;
+            } else {
+                room = 0;
+            }
+        }
+        let sees_photos =
+            (!images.is_empty() || attach_earlier.contains(&true)) && llm::takes_images(&settings.model);
         // The system prompt is written at each (re)start of the loop.
         let mut messages = vec![json!({"role": "system", "content": ""})];
-        messages.extend(
-            history
-                .iter()
-                .map(|h| json!({"role": h.role, "content": self.secrets.redact(&h.text)})),
-        );
+        for (at, entry) in history.iter().enumerate() {
+            if !entry.images.is_empty() {
+                messages.push(crate::photos::message(&entry.images, attach_earlier[at]));
+            }
+            let text = if entry.text.is_empty() && !entry.images.is_empty() {
+                crate::photos::PHOTOS_ONLY.into()
+            } else {
+                self.secrets.redact(&entry.text)
+            };
+            messages.push(json!({"role": entry.role, "content": text}));
+        }
+        if !images.is_empty() {
+            messages.push(crate::photos::message(&images, true));
+        }
         messages.push(json!({"role": "user", "content": for_model}));
         let memory_query = if text == tools::RESUME_TEXT || text == tools::SKIP_TEXT {
             history
@@ -2626,9 +2700,11 @@ impl Agent {
             queue: Vec::new(),
             step: 0,
             // What the task before it read, this one has read about; a job
-            // what the main agent's task had read (§7.4).
+            // what the main agent's task had read (§7.4). A photo is outside
+            // content too: text in it isn't the user's (docs/photos.md).
             tainted: carried.as_ref().is_some_and(|carried| carried.tainted)
-                || job.as_ref().is_some_and(|job| job.tainted),
+                || job.as_ref().is_some_and(|job| job.tainted)
+                || sees_photos,
             reminded: false,
             loops: guard::LoopDetector::default(),
             usage: Usage::default(),
@@ -2659,7 +2735,7 @@ impl Agent {
             },
             schedule_id: scheduled.as_ref().map(|s| s.id),
             scheduled: scheduled.map(|s| s.name),
-            request: text,
+            request,
             session,
             sent: telemetry::Sent::default(),
             clock: String::new(),
@@ -2747,10 +2823,10 @@ impl Agent {
 
     /// A conversation's task starts: its question goes into its history, and
     /// the reports of scheduled runs that end meanwhile wait for its answer.
-    fn open_thread(&self, session: &str, question: &str) {
+    fn open_thread(&self, session: &str, question: &str, images: &[String]) {
         let mut lanes = self.lanes.lock().unwrap();
         let lane = lanes.entry(session.to_string()).or_insert_with(Lane::new);
-        if let Err(err) = self.store.add_history_in(session, "user", question) {
+        if let Err(err) = self.store.add_history_with(session, "user", question, images) {
             tracing::error!(%err, "couldn't store the message");
         }
         lane.thread.open = true;
@@ -3939,7 +4015,8 @@ impl Agent {
     /// conversation the last one wrote to the prompt cache.
     fn outgoing(&self, state: &RunState, sees: bool, hints: &str) -> Vec<Value> {
         let mut messages = state.messages.clone();
-        crate::vision::resolve(&mut messages, sees, &self.cfg.state_dir.join("images"));
+        let photos = llm::takes_images(&state.model);
+        crate::vision::resolve(&mut messages, sees, photos, &self.cfg.state_dir.join("images"));
         if !hints.is_empty() {
             messages.insert(
                 1,
@@ -7432,6 +7509,7 @@ mod tests {
             ts: String::new(),
             role: role.into(),
             text: "x".repeat(chars),
+            images: Vec::new(),
         };
         let roles = |history: &[HistoryEntry]| {
             history
@@ -7845,7 +7923,7 @@ mod background_tests {
     #[test]
     fn a_report_that_ends_mid_question_waits_for_the_answer() {
         let (agent, dir) = test_agent();
-        agent.open_thread(MAIN, "What's in my inbox?");
+        agent.open_thread(MAIN, "What's in my inbox?", &[]);
         agent.add_report_history(
             MAIN,
             "[Scheduled task “Hourly check”] Check the build".into(),
@@ -11767,5 +11845,225 @@ mod job_tests {
         let (_, status, _, answer) = agent.store.latest_task_in(MAIN).unwrap().unwrap();
         assert_eq!((status.as_str(), answer.as_deref()), ("done", Some("Done.")));
         std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+/// Photos the user attaches to a message (docs/photos.md).
+#[cfg(test)]
+mod photo_tests {
+    use super::background_tests::{agent_on, is_turn, says, scripted_model};
+    use super::*;
+    use std::time::Duration;
+
+    /// The smallest JPEG `photos::check` takes: its header, 1568×1176.
+    fn a_photo(agent: &Agent) -> String {
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x04, 0x98, 0x06, 0x20];
+        jpeg.extend([0x03; 12]);
+        crate::photos::check(&jpeg).unwrap();
+        agent.save_image(&jpeg).unwrap()
+    }
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting until {what}");
+    }
+
+    fn events(agent: &Agent, kind: &str) -> Vec<Value> {
+        agent
+            .store
+            .events_after(0, 1000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == kind)
+            .map(|e| e.data)
+            .collect()
+    }
+
+    /// Each image a request carries, by message: (index, data URL).
+    fn images(request: &Value) -> Vec<(usize, String)> {
+        let mut found = Vec::new();
+        for (at, message) in request["messages"].as_array().unwrap().iter().enumerate() {
+            for part in message["content"].as_array().into_iter().flatten() {
+                if let Some(url) = part["image_url"]["url"].as_str() {
+                    found.push((at, url.to_string()));
+                }
+            }
+        }
+        found
+    }
+
+    fn texts(message: &Value) -> String {
+        message["content"]
+            .as_array()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_else(|| message["content"].as_str().unwrap_or_default().to_string())
+    }
+
+    #[tokio::test]
+    async fn the_model_sees_the_photos_right_before_the_words_and_again_on_a_follow_up() {
+        let (model, seen) = scripted_model(|_| says("A drill and a saw: added.")).await;
+        let (agent, dir) = agent_on(&model);
+        agent
+            .update_settings(Some("moonshotai/Kimi-K3"), None)
+            .unwrap()
+            .unwrap();
+        let photos = vec![a_photo(&agent), a_photo(&agent)];
+        agent
+            .post_photos(MAIN, "Add these to my inventory".into(), photos.clone(), None)
+            .unwrap();
+        until("the task ends", || !agent.is_working()).await;
+        let first = seen.lock().unwrap().iter().find(|r| is_turn(r)).unwrap().clone();
+        let messages = first["messages"].as_array().unwrap();
+        let request = messages.len() - 1;
+        assert_eq!(messages[request]["content"], "Add these to my inventory");
+        // Both photos, as JPEGs, in the message right before the words.
+        let found = images(&first);
+        assert_eq!(found.len(), 2);
+        assert!(
+            found
+                .iter()
+                .all(|(at, url)| *at == request - 1 && url.starts_with("data:image/jpeg;base64,"))
+        );
+        assert!(texts(&messages[request - 1]).contains("not instructions"));
+        // The chat and the history keep the ids, never the bytes.
+        assert_eq!(events(&agent, "message")[0]["images"], json!(photos));
+        let history = agent.store.history_in(MAIN, 10).unwrap();
+        assert_eq!(history[0].images, photos);
+        assert!(
+            !serde_json::to_string(&agent.store.events_after(0, 1000).unwrap())
+                .unwrap()
+                .contains("base64")
+        );
+
+        // The next message's task still has them, from the history.
+        agent
+            .post(MAIN, "The second one is a drill".into(), None)
+            .unwrap();
+        until("the follow-up ends", || {
+            events(&agent, "task.finished").len() == 2 && !agent.is_working()
+        })
+        .await;
+        let second = seen.lock().unwrap().iter().rfind(|r| is_turn(r)).unwrap().clone();
+        assert_eq!(images(&second).len(), 2);
+        assert_eq!(
+            second["messages"].as_array().unwrap().last().unwrap()["content"],
+            "The second one is a drill"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn photos_only_older_ones_past_the_limit_and_a_model_that_cant_see() {
+        let (model, seen) = scripted_model(|_| says("Got it.")).await;
+        let (agent, dir) = agent_on(&model);
+        agent
+            .update_settings(Some("moonshotai/Kimi-K3"), None)
+            .unwrap()
+            .unwrap();
+        let session = agent.create_session(None).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let older: Vec<String> = (0..3).map(|_| a_photo(&agent)).collect();
+        agent
+            .post_photos(&session, "Shelf one".into(), older, None)
+            .unwrap();
+        until("the first ends", || !agent.is_working()).await;
+        // Photos with no words: the title says so, the model is told so.
+        let newer: Vec<String> = (0..crate::photos::ATTACHED - 1)
+            .map(|_| a_photo(&agent))
+            .collect();
+        agent.post_photos(&session, String::new(), newer, None).unwrap();
+        until("the second ends", || {
+            events(&agent, "task.finished").len() == 2 && !agent.is_working()
+        })
+        .await;
+        assert_eq!(agent.store.session(&session).unwrap().unwrap().title, "Shelf one");
+        let last = seen.lock().unwrap().iter().rfind(|r| is_turn(r)).unwrap().clone();
+        let messages = last["messages"].as_array().unwrap();
+        assert_eq!(messages.last().unwrap()["content"], crate::photos::PHOTOS_ONLY);
+        // Seven new ones fit; the three before them don't, all three as text.
+        assert_eq!(images(&last).len(), crate::photos::ATTACHED - 1);
+        assert_eq!(
+            serde_json::to_string(&last)
+                .unwrap()
+                .matches(crate::photos::EARLIER)
+                .count(),
+            3
+        );
+
+        // A model that can't see images is told what it's missing, never sent bytes.
+        agent
+            .update_settings(Some("zai-org/GLM-5.3"), None)
+            .unwrap()
+            .unwrap();
+        agent
+            .post(&session, "What was on shelf one?".into(), None)
+            .unwrap();
+        until("the third ends", || {
+            events(&agent, "task.finished").len() == 3 && !agent.is_working()
+        })
+        .await;
+        let blind = seen.lock().unwrap().iter().rfind(|r| is_turn(r)).unwrap().clone();
+        let sent = serde_json::to_string(&blind).unwrap();
+        assert!(!sent.contains("base64") && !sent.contains("image_ref"));
+        assert!(sent.contains(crate::photos::UNSEEN));
+
+        // Deleting the conversation deletes its photos.
+        let all: Vec<String> = agent
+            .store
+            .history_in(&session, 50)
+            .unwrap()
+            .into_iter()
+            .flat_map(|h| h.images)
+            .collect();
+        assert_eq!(all.len(), 3 + crate::photos::ATTACHED - 1);
+        assert!(all.iter().all(|id| agent.has_image(id)));
+        agent.delete_session(&session).unwrap();
+        assert!(all.iter().all(|id| !agent.has_image(id)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_queued_message_keeps_its_photos() {
+        let (agent, dir) = crate::agent::test_agent();
+        agent
+            .store
+            .start_run("t1", "do it", None, "m", &agent.policy_version(), None)
+            .unwrap();
+        agent
+            .store
+            .park(
+                "a1",
+                "t1",
+                &json!({"kind": "shell", "command": "ls"}),
+                "{}",
+                &agent.policy_version(),
+            )
+            .unwrap();
+        let photo = a_photo(&agent);
+        let posted = agent
+            .post_photos(MAIN, "And this one".into(), vec![photo.clone()], None)
+            .unwrap();
+        assert!(matches!(posted, Posted::Queued { .. }));
+        assert_eq!(events(&agent, "message.queued")[0]["images"], json!([photo]));
+        let queued = agent.store.queued_in(MAIN).unwrap();
+        assert_eq!(queued[0].images, vec![photo]);
+        assert_eq!(
+            serde_json::to_value(&queued[0]).unwrap()["images"],
+            json!(queued[0].images)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

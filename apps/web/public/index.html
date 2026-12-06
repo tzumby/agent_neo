@@ -103,9 +103,13 @@
             </p>
             <p class="key-note" role="alert" hidden></p>
             <div class="model-key-note" role="region" aria-label="Model key" hidden></div>
+            <p class="photo-note" role="alert" hidden></p>
             <div class="box">
+              <div class="attachments" aria-label="Photos to send" hidden></div>
               <textarea rows="1" placeholder="Ask your agent" aria-label="Message to your agent"></textarea>
               <div class="box-foot">
+                <button class="attach" type="button" aria-label="Attach photos" title="Attach photos" hidden></button>
+                <input class="attach-input" type="file" accept="image/*" multiple hidden>
                 <select class="model" aria-label="Model" hidden></select>
                 <button class="stop" type="button" aria-label="Stop" hidden></button>
                 <button class="send" type="submit" aria-label="Send" disabled></button>

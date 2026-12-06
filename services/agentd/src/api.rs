@@ -6,7 +6,8 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -57,6 +58,10 @@ pub fn router(agent: Arc<Agent>) -> Router {
         .route("/api/v1/sessions/{id}/browser/front", post(session_browser_front))
         .route("/api/v1/usage", get(usage))
         .route("/api/v1/images/{id}", get(image))
+        .route(
+            "/api/v1/uploads",
+            post(upload).layer(DefaultBodyLimit::max(crate::photos::MAX_BYTES + 1)),
+        )
         .route("/api/v1/settings", get(settings).put(put_settings))
         .route("/api/v1/settings/auto-approve", put(set_auto_approve))
         .route("/api/v1/memory", get(memories))
@@ -253,6 +258,9 @@ async fn status(State(agent): App) -> Json<Value> {
         "last_seq": agent.store.last_seq().unwrap_or(0),
         // The models tasks can use now (older apps list these).
         "known_models": agent.usable_models(),
+        // The models that see the photos a message brings (docs/photos.md):
+        // the apps offer to attach one only with these.
+        "photo_models": llm::all_models().into_iter().filter(|m| llm::takes_images(m)).collect::<Vec<_>>(),
         // The chat model's provider.
         "provider": llm::Provider::of(&agent.settings().model).unwrap_or(agent.cfg.provider).name(),
         // Every provider, its models and where its key comes from (agentd
@@ -298,7 +306,11 @@ fn history(agent: &Agent, session: &str, limit: Option<i64>) -> Response {
 
 #[derive(Deserialize)]
 struct NewMessage {
+    #[serde(default)]
     text: String,
+    /// Photos uploaded first (`POST /uploads`), by id (docs/photos.md).
+    #[serde(default)]
+    images: Vec<String>,
     /// The app's time zone (IANA name) and current UTC offset in seconds, so
     /// the agent knows the user's date ("yesterday").
     #[serde(default)]
@@ -316,15 +328,40 @@ async fn post_message(State(agent): App, headers: HeaderMap, Json(body): Json<Ne
 /// `{queued: {id, position}}` when it waits its turn.
 fn post_to(agent: &Arc<Agent>, session: &str, headers: &HeaderMap, body: NewMessage) -> Response {
     let text = body.text.trim().to_string();
-    if text.is_empty() {
+    if text.is_empty() && body.images.is_empty() {
         return error(StatusCode::BAD_REQUEST, "text is empty");
+    }
+    let mut images = body.images;
+    images.dedup();
+    if images.len() > crate::photos::PER_MESSAGE {
+        return error(
+            StatusCode::BAD_REQUEST,
+            &format!("at most {} photos a message", crate::photos::PER_MESSAGE),
+        );
+    }
+    if let Some(id) = images.iter().find(|id| !agent.has_image(id)) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            &format!("no such photo: {id} (upload it first)"),
+        );
+    }
+    // A model that can't see them would make up what they show.
+    let model = agent.settings().model;
+    if !images.is_empty() && !llm::takes_images(&model) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "{} can't see photos: pick a model that can (Claude or Kimi K3) in Settings",
+                model.rsplit('/').next().unwrap_or(&model)
+            ),
+        );
     }
     if let (Some(timezone), Some(offset)) = (&body.timezone, body.utc_offset)
         && let Some(clock) = UserClock::from_app(timezone, offset)
     {
         agent.set_user_clock(&clock);
     }
-    match agent.post(session, text, caller(headers)) {
+    match agent.post_photos(session, text, images, caller(headers)) {
         Ok(posted) => (StatusCode::ACCEPTED, Json(posted.json())).into_response(),
         Err(PostError::NotFound) => error(
             StatusCode::NOT_FOUND,
@@ -1590,6 +1627,23 @@ async fn delete_secret(
     }
 }
 
+/// A photo for a message (docs/photos.md): the bytes, a JPEG or PNG the app
+/// has shrunk. 201 `{id}`, for the message's `images`.
+async fn upload(State(agent): App, body: Bytes) -> Response {
+    if let Err(why) = crate::photos::check(&body) {
+        let status = if body.len() > crate::photos::MAX_BYTES {
+            StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        };
+        return error(status, why);
+    }
+    match agent.save_image(&body) {
+        Ok(id) => (StatusCode::CREATED, Json(json!({"id": id}))).into_response(),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err:#}")),
+    }
+}
+
 async fn image(State(agent): App, Path(id): Path<String>) -> Response {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit()) {
         return error(StatusCode::BAD_REQUEST, "bad image id");
@@ -2367,5 +2421,88 @@ mod tests {
                 json!({"run": "t9", "status": "error", "session": "main"})
             )
         );
+    }
+
+    /// The smallest JPEG the upload takes: its header, 1568×1176.
+    fn jpeg() -> Vec<u8> {
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x04, 0x98, 0x06, 0x20];
+        jpeg.extend([0x03; 12]);
+        jpeg
+    }
+
+    #[tokio::test]
+    async fn a_photo_is_uploaded_then_named_by_the_message() {
+        let (agent, dir) = crate::agent::test_agent();
+        // `main` waits on a card, so the messages queue: no model is called.
+        agent
+            .store
+            .start_run("t1", "do it", None, "m", &agent.policy_version(), None)
+            .unwrap();
+        agent
+            .store
+            .park(
+                "a1",
+                "t1",
+                &json!({"kind": "shell", "command": "ls"}),
+                "{}",
+                &agent.policy_version(),
+            )
+            .unwrap();
+        let up = |bytes: Vec<u8>| upload(State(agent.clone()), Bytes::from(bytes));
+        assert_eq!(
+            up(b"GIF89a".to_vec()).await.status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        let mut big = jpeg();
+        big.resize(crate::photos::MAX_BYTES + 1, 0);
+        assert_eq!(up(big).await.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let reply = up(jpeg()).await;
+        assert_eq!(reply.status(), StatusCode::CREATED);
+        let id = body(reply).await["id"].as_str().unwrap().to_string();
+        assert!(agent.has_image(&id));
+        // Served back as it came.
+        let served = image(State(agent.clone()), Path(id.clone())).await;
+        assert_eq!(served.headers()[header::CONTENT_TYPE], "image/jpeg");
+
+        let with = |text: &str, images: Value| -> Json<NewMessage> {
+            Json(serde_json::from_value(json!({"text": text, "images": images})).unwrap())
+        };
+        let post = |message| post_message(State(agent.clone()), HeaderMap::new(), message);
+        // The test desktop's model is GLM-5.3, which can't see images.
+        let blind = post(with("what's this?", json!([id]))).await;
+        assert_eq!(blind.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            body(blind).await["error"]
+                .as_str()
+                .unwrap()
+                .contains("GLM-5.3 can't see photos")
+        );
+        agent
+            .update_settings(Some("moonshotai/Kimi-K3"), None)
+            .unwrap()
+            .unwrap();
+        let unknown = post(with("what's this?", json!(["0123456789abcdef0123456789abcdef"]))).await;
+        assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+        let sneaky = post(with("what's this?", json!(["../../agentd.db"]))).await;
+        assert_eq!(sneaky.status(), StatusCode::BAD_REQUEST);
+        let nine: Vec<String> = (0..9).map(|i| format!("{}{i}", &id[..31])).collect();
+        let many = post(with("all of these", json!(nine))).await;
+        assert_eq!(many.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            post(with("  ", json!([]))).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        // Photos with no words are a message.
+        let reply = post(with("", json!([id]))).await;
+        assert_eq!(reply.status(), StatusCode::ACCEPTED);
+        assert_eq!(body(reply).await["queued"]["position"], 1);
+        assert_eq!(agent.store.queued_in(MAIN).unwrap()[0].images, vec![id]);
+
+        let status = status(State(agent.clone())).await.0;
+        let models = status["photo_models"].as_array().unwrap();
+        assert!(models.contains(&json!("moonshotai/Kimi-K3")));
+        assert!(models.contains(&json!("claude-opus-5-5")));
+        assert!(!models.contains(&json!("zai-org/GLM-5.3")));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

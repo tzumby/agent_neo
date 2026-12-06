@@ -79,4 +79,5 @@ echo "Try: a question; \"sign in\" (Action needed); \"schedule a report\" (a run
 echo "     \"write a message\", \"risky command\", \"schedule after reading\" (cards to edit);"
 echo "     \"make a plan\" (the plan checklist); \"post with a plan\" (one plan card, then nothing more to approve);"
 echo "     \"keep checking\" (the supervisor finds it stuck: it checks every 6 steps here)."
+echo "     Photos: pick Kimi K3 under the box (GLM-5.3 can't see them), then attach, paste or drop one."
 wait

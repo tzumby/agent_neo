@@ -10,7 +10,11 @@ export class ApiError extends Error {
 
 async function request(method, path, body) {
   const init = { method, headers: { Accept: "application/json" }, credentials: "same-origin" };
-  if (body !== undefined) {
+  if (typeof Blob !== "undefined" && body instanceof Blob) {
+    // A photo: its bytes as they are.
+    init.headers["Content-Type"] = body.type || "application/octet-stream";
+    init.body = body;
+  } else if (body !== undefined) {
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
   }
@@ -45,10 +49,15 @@ export function agentParam(agent, first = true) {
   return agent && agent !== "main" ? `${first ? "?" : "&"}agent=${enc(agent)}` : "";
 }
 
-/** A message, with where the person is (for "tomorrow at 8"). */
-function withTime(text) {
+/**
+ * A message, with where the person is (for "tomorrow at 8"), and the photos
+ * uploaded for it (docs/photos.md), only when there are some.
+ */
+export function withTime(text, images = []) {
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  return { text, timezone, utc_offset: -new Date().getTimezoneOffset() * 60 };
+  const message = { text, timezone, utc_offset: -new Date().getTimezoneOffset() * 60 };
+  if (images.length) message.images = images;
+  return message;
 }
 
 export const api = {
@@ -60,6 +69,8 @@ export const api = {
     request("GET", `/api/v1/events/page?limit=${limit}&kinds=${enc(kinds.join(","))}${before ? `&before=${before}` : ""}${session ? `&session=${enc(session)}` : ""}`),
   // The old endpoints: main's, on any desktop.
   send: (text) => request("POST", "/api/v1/messages", withTime(text)),
+  // A photo for a message (agentd 0.31.0): `{id}`.
+  upload: (blob) => request("POST", "/api/v1/uploads", blob),
   stop: () => request("POST", "/api/v1/stop", {}),
   // `text`, `plan`: the person's version of the card's text, or of a plan
   // card's steps; each left out (undefined) unless they changed it. `note`:
@@ -75,7 +86,7 @@ export const api = {
   createSession: (agent) => request("POST", "/api/v1/sessions", agent && agent !== "main" ? { agent } : {}),
   updateSession: (id, change) => request("PATCH", `/api/v1/sessions/${enc(id)}`, change),
   deleteSession: (id) => request("DELETE", `/api/v1/sessions/${enc(id)}`, {}),
-  sendTo: (session, text) => request("POST", `/api/v1/sessions/${enc(session)}/messages`, withTime(text)),
+  sendTo: (session, text, images) => request("POST", `/api/v1/sessions/${enc(session)}/messages`, withTime(text, images)),
   unqueue: (session, id) => request("DELETE", `/api/v1/sessions/${enc(session)}/queue/${enc(id)}`, {}),
   stopSession: (session) => request("POST", `/api/v1/sessions/${enc(session)}/stop`, {}),
   usage: (days = 30) => request("GET", `/api/v1/usage?days=${days}`),

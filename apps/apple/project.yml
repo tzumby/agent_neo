@@ -55,6 +55,9 @@ targets:
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        # The composer's Take Photo (docs/photos.md). The photo library needs
+        # no permission: its picker runs outside the app.
+        NSCameraUsageDescription: Take a photo to send to your agent with a message.
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ${APP_BUNDLE_ID}

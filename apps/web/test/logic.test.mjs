@@ -7,7 +7,8 @@ import { test } from "node:test";
 import { findKey, isValidName, normalizedName } from "../public/assets/js/keys.js";
 import { inline, parse, safeHref } from "../public/assets/js/markdown.js";
 import { deviceLabel, fromBase64Url, iosOutsideHomeScreen, isIOS, ownSubscription, pushState, pushSupported } from "../public/assets/js/push.js";
-import { ApiError, api } from "../public/assets/js/api.js";
+import { ApiError, api, withTime } from "../public/assets/js/api.js";
+import { desktopTakesPhotos, fitWithin, modelSeesPhotos, photoIds, photoUrl } from "../public/assets/js/photos.js";
 import { Store } from "../public/assets/js/store.js";
 import { keyLabel, keySource, providerOf, savedWords } from "../public/assets/js/modelkeys.js";
 import {
@@ -739,4 +740,52 @@ test("a model key is pasted once: sent to the desktop, never shown again, and na
     ["PUT", "/api/v1/model-keys/together", { value: "tgp_v1_example" }],
     ["DELETE", "/api/v1/model-keys/anthropic", {}],
   ]);
+});
+
+// --- Photos (docs/photos.md) ---------------------------------------------------------
+
+test("a photo is sent at a size the model reads as it is, never enlarged", () => {
+  // A phone's 12 MP photo: within 1568 px and about 1.15 MP, its shape kept.
+  const phone = fitWithin(4032, 3024);
+  assert.ok(phone.width <= 1568 && phone.width * phone.height <= 1_150_000);
+  assert.ok(Math.abs(phone.width / phone.height - 4032 / 3024) < 0.01);
+  // A tall screenshot: its long side is the limit.
+  const tall = fitWithin(1170, 2532);
+  assert.ok(tall.height <= 1568 && tall.width * tall.height <= 1_150_000);
+  assert.deepEqual(fitWithin(800, 600), { width: 800, height: 600 });
+  assert.deepEqual(fitWithin(0, 600), { width: 0, height: 0 });
+});
+
+test("the composer offers photos only for a model that sees them, on a desktop that takes them", () => {
+  const status = { photo_models: ["claude-opus-5-5", "moonshotai/Kimi-K3"], settings: { model: "claude-opus-5-5" } };
+  assert.equal(desktopTakesPhotos(status), true);
+  assert.equal(modelSeesPhotos(status), true);
+  assert.equal(modelSeesPhotos({ ...status, settings: { model: "zai-org/GLM-5.3" } }), false);
+  // An older desktop: no photo_models, no paperclip.
+  assert.equal(desktopTakesPhotos({ settings: { model: "claude-opus-5-5" } }), false);
+  assert.equal(modelSeesPhotos({ settings: { model: "claude-opus-5-5" } }), false);
+});
+
+test("a message's photos show with it, queued or sent; only agentd's ids", () => {
+  const a = "0123456789abcdef0123456789abcdef";
+  const b = "fedcba9876543210fedcba9876543210";
+  const t = new Timeline([
+    ev("message.queued", { id: "q1", text: "And these", images: [b], created: 5 }),
+    ev("message", { role: "user", text: "", task: "t1", images: [a, "../../etc/passwd", 7] }),
+    ev("task.started", { task: "t1" }),
+  ]);
+  const [user] = t.visible();
+  assert.equal(user.type, "user");
+  assert.deepEqual(user.images, [a]);
+  assert.equal(user.text, "");
+  assert.deepEqual(t.queue()[0].images, [b]);
+  // From the conversation's list too (before its event arrives).
+  assert.deepEqual(new Timeline([]).queue([{ id: "q2", text: "", images: [a], created: 1 }])[0].images, [a]);
+  assert.deepEqual(photoIds("nope"), []);
+  assert.equal(photoUrl(a), `/api/v1/images/${a}`);
+});
+
+test("a message carries photos only when it has some, so an older desktop gets what it knows", () => {
+  assert.equal("images" in withTime("hi"), false);
+  assert.deepEqual(withTime("", ["0123456789abcdef0123456789abcdef"]).images, ["0123456789abcdef0123456789abcdef"]);
 });

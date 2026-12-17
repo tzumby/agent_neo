@@ -68,11 +68,14 @@ final class StubAgentd: @unchecked Sendable {
         lock.withLock { host.flatMap { stubs[$0] } }
     }
 
-    private static let session: URLSession = {
+    private static let session = makeSession()
+
+    /// A new session whose requests go to the stubs.
+    static func makeSession() -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [StubProtocol.self]
         return URLSession(configuration: configuration)
-    }()
+    }
 }
 
 private final class StubProtocol: URLProtocol {

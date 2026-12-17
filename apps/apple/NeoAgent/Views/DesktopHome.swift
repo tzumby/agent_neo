@@ -146,9 +146,12 @@ extension TailnetService {
         desktops.first { $0.online == true } ?? desktops.first
     }
 
-    /// agentd on the desktop, through the tailnet.
+    /// agentd on the desktop, through the tailnet. Each request takes the
+    /// session current then: a client kept across a reconnect (the store's,
+    /// a task's) never uses the replaced session, which is invalidated.
     func client(for desktop: TailnetStatus.Peer) -> AgentClient? {
-        session.map { AgentClient(host: desktop.host, session: $0) }
+        guard let session else { return nil }
+        return AgentClient(host: desktop.host) { [self] in currentSession() ?? session }
     }
 
     /// VNC through the node's proxy, to the desktop's tailnet IP (no DNS needed).

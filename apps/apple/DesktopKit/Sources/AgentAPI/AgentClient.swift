@@ -421,7 +421,10 @@ public enum AgentError: LocalizedError, Equatable {
 /// Talks to agentd on the desktop, e.g. https://neo-agent.tail57aeb.ts.net.
 public struct AgentClient: Sendable {
     public let baseURL: URL
-    let session: URLSession
+    /// Asked for the session on every request (see `init(host:currentSession:)`).
+    private let currentSession: @Sendable () -> URLSession
+    /// The session for a request starting now.
+    var session: URLSession { currentSession() }
     /// The agent the user made whose conversations, memory, schedules and
     /// keys this client reaches (`scoped(to:)`); nil: the main agent's.
     public internal(set) var agent: String?
@@ -431,8 +434,22 @@ public struct AgentClient: Sendable {
     }
 
     public init(baseURL: URL, session: URLSession) {
+        self.init(baseURL: baseURL, currentSession: { session })
+    }
+
+    /// A client that asks for the session each time it starts a request, so
+    /// one kept across a reconnect (by a task, by the chat store) uses the
+    /// new session rather than the one it was made with. The tailnet's
+    /// session is replaced after the app was suspended or the Mac slept, and
+    /// the old one is invalidated: a request started on it raises an
+    /// Objective-C exception that ends the app.
+    public init(host: String, currentSession: @escaping @Sendable () -> URLSession) {
+        self.init(baseURL: URL(string: "https://\(host)")!, currentSession: currentSession)
+    }
+
+    public init(baseURL: URL, currentSession: @escaping @Sendable () -> URLSession) {
         self.baseURL = baseURL
-        self.session = session
+        self.currentSession = currentSession
     }
 
     // MARK: Reading

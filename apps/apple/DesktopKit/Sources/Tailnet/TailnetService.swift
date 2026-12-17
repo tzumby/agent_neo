@@ -43,6 +43,9 @@ public final class TailnetService {
     private var runningSince: Date?
     /// Requests through the tailnet (SOCKS5 proxy into the node). Set while running.
     public private(set) var session: URLSession?
+    /// The newest session, readable from any thread (`currentSession()`).
+    /// Unlike `session`, kept after a stop: a client made earlier may still ask.
+    private nonisolated let latestSession = Mutex<URLSession?>(nil)
     /// The node's loopback SOCKS5 proxy, for raw connections such as VNC. Set while running.
     public private(set) var proxy: Proxy?
     /// Goes up each time `session` and `proxy` are replaced, so streams know to reconnect.
@@ -114,6 +117,13 @@ public final class TailnetService {
         await restart()
     }
 
+    /// The session a request starting now should use, from any thread. A
+    /// client that asks for it per request (`AgentClient(host:currentSession:)`)
+    /// never starts one on a replaced session, which is invalidated.
+    public nonisolated func currentSession() -> URLSession? {
+        latestSession.withLock { $0 }
+    }
+
     /// Forgets this device's Tailscale identity; the next start asks to sign in.
     public func logOut() async {
         await stop(keepingConnections: false)
@@ -176,8 +186,13 @@ public final class TailnetService {
                     let (configuration, loopback) = try await URLSessionConfiguration.tailscaleSession(node)
                     guard self.node === node else { return }
                     configuration.timeoutIntervalForRequest = 30
-                    session?.invalidateAndCancel()
-                    session = URLSession(configuration: configuration)
+                    let fresh = URLSession(configuration: configuration)
+                    let replaced = latestSession.withLock { latest in
+                        defer { latest = fresh }
+                        return latest
+                    }
+                    session = fresh
+                    if let replaced { Self.retire(replaced) }
                     proxy = Proxy(
                         host: loopback.ip ?? "127.0.0.1", port: UInt16(loopback.port ?? 0),
                         username: "tsnet", password: loopback.proxyCredential)
@@ -198,6 +213,17 @@ public final class TailnetService {
             if phase == .running || phase == .reconnecting { return }
             phase = .starting
         }
+    }
+
+    /// Ends a replaced session's requests now (the event stream reconnects on
+    /// the new one), and invalidates it a minute later, when nothing can still
+    /// be starting a request on it. Invalidating it at once crashed the apps
+    /// after a sleep or a suspension: a client holding it started a request on
+    /// an invalidated session ("Task created in a session that has been
+    /// invalidated", an Objective-C exception Swift can't catch).
+    private nonisolated static func retire(_ session: URLSession) {
+        session.getAllTasks { tasks in tasks.forEach { $0.cancel() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 60) { session.finishTasksAndInvalidate() }
     }
 
     /// Whether something accepts TCP connections at the proxy's address within a second.
